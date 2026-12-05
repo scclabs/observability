@@ -1,0 +1,12 @@
+observability ({{ .Chart.AppVersion }}) has been deployed to namespace {{ .Release.Namespace }}.
+
+1. Enable tenant metrics credentials & optional Managed Grafana for any Namespace:
+   kubectl label namespace <your-namespace> obs.scclabs.dev/enabled=true
+   kubectl -n <your-namespace> get metricstenant default
+
+2. Retrieve Basic Auth / Bearer credentials for external Grafana:
+   kubectl -n <your-namespace> get secret observability-credentials -o jsonpath='{.data.token}' | base64 -d
+{{- if not .Values.gateway.upstreamURL }}
+
+NOTE: gateway.upstreamURL is currently empty; set gateway.upstreamURL (e.g. http://vmsingle.mon.svc:8428) to deploy observability-gateway.
+{{- end }}

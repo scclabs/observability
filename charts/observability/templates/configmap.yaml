@@ -1,0 +1,143 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "observability.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    gateway:
+      internalURL: {{ include "observability.internalGatewayURL" . | quote }}
+      externalURL: {{ .Values.gateway.externalURL | quote }}
+      rotationGracePeriod: {{ .Values.gateway.rotationGracePeriod | default "5m" | quote }}
+    grafana:
+      enabled: {{ .Values.grafana.enabled }}
+      adminURL: {{ .Values.grafana.adminURL | quote }}
+      externalURL: {{ .Values.grafana.externalURL | quote }}
+      adminSecretName: {{ .Values.grafana.adminSecretName | quote }}
+      orgPrefix: {{ .Values.grafana.orgPrefix | default "ns:" | quote }}
+      defaultRole: {{ .Values.grafana.defaultRole | default "Viewer" | quote }}
+      localUser:
+        enabled: {{ .Values.grafana.localUser.enabled }}
+      dashboards:
+        builtin: {{ .Values.grafana.dashboards.builtin }}
+{{- if and .Values.grafana.enabled .Values.grafana.dashboards.builtin }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "observability.fullname" . }}-builtin-dashboards
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    obs.scclabs.dev/grafana-dashboard: "true"
+data:
+  namespace-overview.json: |
+    {
+      "uid": "namespace-overview",
+      "title": "Namespace Resource Overview",
+      "schemaVersion": 39,
+      "editable": false,
+      "refresh": "30s",
+      "time": { "from": "now-1h", "to": "now" },
+      "tags": ["scclabs", "kubernetes", "namespace"],
+      "panels": [
+        {
+          "id": 1,
+          "type": "timeseries",
+          "title": "Pod CPU Usage (Cores)",
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "sum by (pod) (rate(container_cpu_usage_seconds_total{container!=\"\",image!=\"\"}[5m]))", "legendFormat": "{{ "{{" }}pod{{ "}}" }}" }
+          ]
+        },
+        {
+          "id": 2,
+          "type": "timeseries",
+          "title": "Pod Memory Working Set (Bytes)",
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "sum by (pod) (container_memory_working_set_bytes{container!=\"\",image!=\"\"})", "legendFormat": "{{ "{{" }}pod{{ "}}" }}" }
+          ]
+        },
+        {
+          "id": 3,
+          "type": "timeseries",
+          "title": "Pod Network RX / TX (Bytes/s)",
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "sum by (pod) (rate(container_network_receive_bytes_total[5m]))", "legendFormat": "rx {{ "{{" }}pod{{ "}}" }}" },
+            { "refId": "B", "expr": "-sum by (pod) (rate(container_network_transmit_bytes_total[5m]))", "legendFormat": "tx {{ "{{" }}pod{{ "}}" }}" }
+          ]
+        },
+        {
+          "id": 4,
+          "type": "timeseries",
+          "title": "PVC Storage Usage (%)",
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "100 * kubelet_volume_stats_used_bytes / clamp_min(kubelet_volume_stats_capacity_bytes, 1)", "legendFormat": "{{ "{{" }}persistentvolumeclaim{{ "}}" }}" }
+          ]
+        }
+      ]
+    }
+  dcgm-gpu-overview.json: |
+    {
+      "uid": "dcgm-gpu-overview",
+      "title": "NVIDIA DCGM GPU Overview",
+      "schemaVersion": 39,
+      "editable": false,
+      "refresh": "15s",
+      "time": { "from": "now-1h", "to": "now" },
+      "tags": ["scclabs", "gpu", "dcgm"],
+      "panels": [
+        {
+          "id": 1,
+          "type": "timeseries",
+          "title": "GPU SM Utilization (%)",
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "DCGM_FI_DEV_GPU_UTIL", "legendFormat": "{{ "{{" }}pod{{ "}}" }} GPU{{ "{{" }}gpu{{ "}}" }}" }
+          ]
+        },
+        {
+          "id": 2,
+          "type": "timeseries",
+          "title": "GPU Framebuffer Memory Used (MiB)",
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "DCGM_FI_DEV_FB_USED", "legendFormat": "{{ "{{" }}pod{{ "}}" }} GPU{{ "{{" }}gpu{{ "}}" }} used" },
+            { "refId": "B", "expr": "DCGM_FI_DEV_FB_USED + DCGM_FI_DEV_FB_FREE", "legendFormat": "{{ "{{" }}pod{{ "}}" }} GPU{{ "{{" }}gpu{{ "}}" }} total" }
+          ]
+        },
+        {
+          "id": 3,
+          "type": "timeseries",
+          "title": "GPU Power Usage (W) & Temperature (C)",
+          "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "DCGM_FI_DEV_POWER_USAGE", "legendFormat": "{{ "{{" }}pod{{ "}}" }} GPU{{ "{{" }}gpu{{ "}}" }} W" },
+            { "refId": "B", "expr": "DCGM_FI_DEV_GPU_TEMP", "legendFormat": "{{ "{{" }}pod{{ "}}" }} GPU{{ "{{" }}gpu{{ "}}" }} C" }
+          ]
+        },
+        {
+          "id": 4,
+          "type": "timeseries",
+          "title": "GPU XID Errors",
+          "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "targets": [
+            { "refId": "A", "expr": "DCGM_FI_DEV_XID_ERRORS", "legendFormat": "{{ "{{" }}pod{{ "}}" }} GPU{{ "{{" }}gpu{{ "}}" }}" }
+          ]
+        }
+      ]
+    }
+{{- end }}

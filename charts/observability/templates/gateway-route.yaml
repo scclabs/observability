@@ -1,0 +1,71 @@
+{{- if and .Values.gateway.enabled .Values.gateway.upstreamURL }}
+{{- $gwName := include "observability.gatewayName" . -}}
+{{- $svcPort := .Values.gateway.service.port | default 80 | int -}}
+{{- if .Values.gateway.httpRoute.enabled }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $gwName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+  {{- with .Values.gateway.httpRoute.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  parentRefs:
+    - name: {{ required "gateway.httpRoute.parentName is required when gateway.httpRoute.enabled=true" .Values.gateway.httpRoute.parentName }}
+      {{- with .Values.gateway.httpRoute.parentNamespace }}
+      namespace: {{ . }}
+      {{- end }}
+      {{- with .Values.gateway.httpRoute.sectionName }}
+      sectionName: {{ . }}
+      {{- end }}
+  hostnames:
+    - {{ required "gateway.httpRoute.host is required when gateway.httpRoute.enabled=true" .Values.gateway.httpRoute.host | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: {{ $gwName }}
+          port: {{ $svcPort }}
+{{- end }}
+{{- if .Values.gateway.ingress.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $gwName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+  {{- with .Values.gateway.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.gateway.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.gateway.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ required "gateway.ingress.host is required when gateway.ingress.enabled=true" .Values.gateway.ingress.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $gwName }}
+                port:
+                  number: {{ $svcPort }}
+{{- end }}
+{{- end }}

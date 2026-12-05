@@ -1,0 +1,95 @@
+# Default values for observability.
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+# Control-plane operator (cmd/manager)
+manager:
+  image:
+    repository: ghcr.io/scclabs/observability
+    tag: ""
+    pullPolicy: IfNotPresent
+  replicas: 1
+  leaderElection: false
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# Stateless VictoriaMetrics tenant query gateway (cmd/gateway).
+# Deployment/Service render when gateway.enabled=true and gateway.upstreamURL is non-empty.
+gateway:
+  enabled: true
+  image:
+    repository: ghcr.io/scclabs/observability-gateway
+    tag: ""
+    pullPolicy: IfNotPresent
+  replicas: 2
+  listenAddr: ":8081"
+  # VictoriaMetrics query base URL (e.g. http://vmsingle-vmc-vmstack.mon.svc:8428 or http://vmselect.mon.svc:8481/select/0/prometheus)
+  upstreamURL: ""
+  # Public base URL exposed to tenants (e.g. https://metrics.example.com), written into MetricsTenant.status.metricsURL
+  externalURL: ""
+  rotationGracePeriod: "5m"
+  maxRange: "336h"
+  maxPoints: 11000
+  maxConcurrentPerNamespace: 8
+  upstreamTimeout: "30s"
+  auth:
+    crdCredentials: true
+    k8sTokenReview: false
+    kubeport:
+      # Optional kp-apiserver base URL; when empty and autoDiscoverSameRelease=true, points to <release>-kp-apiserver.
+      url: ""
+      autoDiscoverSameRelease: false
+      expectedAudience: "metrics"
+      requiredScope: "metrics:read"
+      cacheTTL: "30s"
+  service:
+    type: ClusterIP
+    port: 80
+  httpRoute:
+    enabled: false
+    parentName: ""
+    parentNamespace: ""
+    sectionName: ""
+    host: ""
+    annotations: {}
+  ingress:
+    enabled: false
+    className: ""
+    host: ""
+    annotations: {}
+    tls: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Managed multi-tenant Grafana provisioning (optional)
+grafana:
+  enabled: false
+  adminURL: ""
+  externalURL: ""
+  adminSecretName: ""
+  orgPrefix: "ns:"
+  defaultRole: "Viewer"
+  localUser:
+    enabled: false
+  dashboards:
+    builtin: true

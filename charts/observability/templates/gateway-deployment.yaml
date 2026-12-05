@@ -1,0 +1,107 @@
+{{- if and .Values.gateway.enabled .Values.gateway.upstreamURL }}
+{{- $gwName := include "observability.gatewayName" . -}}
+{{- $tag := .Values.gateway.image.tag | default .Chart.AppVersion -}}
+{{- $kpURL := include "observability.kubeportURL" . -}}
+{{- $needK8sAPI := or .Values.gateway.auth.crdCredentials .Values.gateway.auth.k8sTokenReview -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $gwName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  replicas: {{ .Values.gateway.replicas | default 2 }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: gateway
+  template:
+    metadata:
+      labels:
+        {{- include "observability.labels" . | nindent 8 }}
+        app.kubernetes.io/component: gateway
+    spec:
+      serviceAccountName: {{ $gwName }}
+      automountServiceAccountToken: {{ $needK8sAPI }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: {{ printf "%s:%s" .Values.gateway.image.repository $tag }}
+          imagePullPolicy: {{ .Values.gateway.image.pullPolicy | default "IfNotPresent" }}
+          args:
+            - --listen-addr={{ .Values.gateway.listenAddr | default ":8081" }}
+            - --upstream-url={{ .Values.gateway.upstreamURL }}
+            - --crd-credentials={{ .Values.gateway.auth.crdCredentials }}
+            - --k8s-tokenreview={{ .Values.gateway.auth.k8sTokenReview }}
+            {{- if $kpURL }}
+            - --kubeport-url={{ $kpURL }}
+            - --expected-audience={{ .Values.gateway.auth.kubeport.expectedAudience | default "metrics" }}
+            - --required-scope={{ .Values.gateway.auth.kubeport.requiredScope | default "metrics:read" }}
+            {{- end }}
+            - --auth-cache-ttl={{ .Values.gateway.auth.kubeport.cacheTTL | default "30s" }}
+            - --max-range={{ .Values.gateway.maxRange | default "336h" }}
+            - --max-points={{ .Values.gateway.maxPoints | default 11000 }}
+            - --max-concurrent-per-ns={{ .Values.gateway.maxConcurrentPerNamespace | default 8 }}
+            - --upstream-timeout={{ .Values.gateway.upstreamTimeout | default "30s" }}
+          ports:
+            - name: http
+              containerPort: 8081
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $gwName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  type: {{ .Values.gateway.service.type | default "ClusterIP" }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: gateway
+  ports:
+    - name: http
+      port: {{ .Values.gateway.service.port | default 80 }}
+      targetPort: http
+{{- end }}

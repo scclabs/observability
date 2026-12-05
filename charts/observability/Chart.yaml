@@ -1,0 +1,20 @@
+apiVersion: v2
+name: observability
+description: Kubernetes 多租户可观测性算子与 VictoriaMetrics/Grafana 命名空间隔离查询网关
+home: https://github.com/scclabs/observability
+sources:
+  - https://github.com/scclabs/observability
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+keywords:
+  - kubernetes
+  - operator
+  - observability
+  - victoriametrics
+  - grafana
+maintainers:
+  - name: scclabs
+    url: https://github.com/scclabs
+annotations:
+  org.opencontainers.image.source: https://github.com/scclabs/observability

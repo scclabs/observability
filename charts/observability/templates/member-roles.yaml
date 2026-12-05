@@ -1,0 +1,34 @@
+# Aggregated roles consumed by workspace (workspace-admin / workspace-view) and
+# standard Kubernetes RBAC (admin / view) inside tenant namespaces.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: observability-member-admin
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    workspace.scclabs.dev/aggregate-to-member: admin
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+rules:
+  - apiGroups: ["obs.scclabs.dev"]
+    resources: ["metricstenants"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["obs.scclabs.dev"]
+    resources: ["metricstenants/status"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: observability-member-view
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    workspace.scclabs.dev/aggregate-to-member: view
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+rules:
+  - apiGroups: ["obs.scclabs.dev"]
+    resources: ["metricstenants", "metricstenants/status"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["observability-credentials", "observability-grafana-login"]
+    verbs: ["get"]

@@ -1,0 +1,20 @@
+defaultBaseImage: gcr.io/distroless/static:nonroot
+defaultPlatforms:
+  - linux/amd64
+builds:
+  - id: manager
+    dir: .
+    main: ./cmd/manager
+    ldflags:
+      - -s -w
+      - -X github.com/scclabs/observability/pkg/version.Version={{.Env.VERSION}}
+      - -X github.com/scclabs/observability/pkg/version.Commit={{.Env.COMMIT}}
+      - -X github.com/scclabs/observability/pkg/version.BuildDate={{.Env.BUILD_DATE}}
+  - id: gateway
+    dir: .
+    main: ./cmd/gateway
+    ldflags:
+      - -s -w
+      - -X github.com/scclabs/observability/pkg/version.Version={{.Env.VERSION}}
+      - -X github.com/scclabs/observability/pkg/version.Commit={{.Env.COMMIT}}
+      - -X github.com/scclabs/observability/pkg/version.BuildDate={{.Env.BUILD_DATE}}
