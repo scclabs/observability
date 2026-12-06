@@ -90,8 +90,15 @@ func main() {
 		metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restCfg := ctrl.GetConfigOrDie()
+	if restCfg.QPS == 0 {
+		restCfg.QPS = 50
+		restCfg.Burst = 100
+	}
+
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
+		Cache:                  controller.ManagerCacheOptions(configNamespace),
 		Metrics:                metricsServerOptions,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
@@ -112,6 +119,7 @@ func main() {
 
 	if err := (&controller.MetricsTenantReconciler{
 		Client:          mgr.GetClient(),
+		APIReader:       mgr.GetAPIReader(),
 		Scheme:          mgr.GetScheme(),
 		ConfigNamespace: configNamespace,
 		ConfigName:      configName,

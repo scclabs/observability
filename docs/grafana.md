@@ -14,7 +14,7 @@
 
 ## 2. 平台托管多租户 Grafana
 
-开启 `grafana.enabled=true` 并提供 `grafana.adminURL` 与 `grafana.adminSecretName`（包含 `admin-user` 与 `admin-password`）后，算子自动为每个租户执行：
+开启 `grafana.enabled=true` 并提供 `grafana.adminURL` 与 `grafana.adminSecretName`（包含 `admin-user`/`admin-password` 或 `username`/`password`）后，算子自动为每个租户执行：
 
 1. **独立 Organization（`ns:<namespace>`）**：严禁使用单 Org + Folder 做多租户隔离；每个 Namespace 拥有独立 Org（绝不操作 `orgId=1`）。
 2. **锁定版回源数据源（`uid: "prometheus"`）**：`editable: false`，经集群内网回源 `observability-gateway`，使用由 `HMAC-SHA256` 绑定 `Namespace.UID` 派生的内部令牌（与外置 `observability-credentials` 隔离，外置密钥轮换不影响托管大盘）。

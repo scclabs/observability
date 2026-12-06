@@ -65,6 +65,7 @@ func New(dyn dynamic.Interface, resync time.Duration) *Store {
 		},
 	)
 	inf := factory.ForResource(gvr).Informer()
+	_ = inf.SetTransform(stripTenantTransform)
 	s := &Store{
 		informer: inf,
 		records:  map[string]gateway.TenantRecord{},
@@ -77,6 +78,27 @@ func New(dyn dynamic.Interface, resync time.Duration) *Store {
 	return s
 }
 
+func stripTenantTransform(obj any) (any, error) {
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return obj, nil
+	}
+	u.SetManagedFields(nil)
+	u.SetAnnotations(nil)
+	u.SetLabels(nil)
+	u.SetFinalizers(nil)
+	u.SetOwnerReferences(nil)
+	if status, ok := u.Object["status"].(map[string]any); ok {
+		delete(status, "conditions")
+		delete(status, "grafana")
+		delete(status, "metricsURL")
+		delete(status, "credentialsSecret")
+		delete(status, "activeRotateID")
+		delete(status, "observedGeneration")
+	}
+	return u, nil
+}
+
 // Start runs the informer until ctx is cancelled.
 func (s *Store) Start(ctx context.Context) {
 	s.informer.Run(ctx.Done())
@@ -87,17 +109,12 @@ func (s *Store) HasSynced() bool {
 	return s.informer.HasSynced()
 }
 
-// LookupTenant returns the cached TenantRecord for namespace.
+// LookupTenant returns the cached immutable TenantRecord for namespace with zero allocations.
 func (s *Store) LookupTenant(namespace string) (gateway.TenantRecord, bool) {
 	s.mu.RLock()
 	rec, ok := s.records[namespace]
 	s.mu.RUnlock()
-	if !ok {
-		return gateway.TenantRecord{}, false
-	}
-	cp := rec
-	cp.UserCredentialHashes = append([]gateway.HashEntry(nil), rec.UserCredentialHashes...)
-	return cp, true
+	return rec, ok
 }
 
 func (s *Store) upsert(obj any) {
@@ -145,12 +162,21 @@ func parseUnstructuredTenant(u *unstructured.Unstructured) gateway.TenantRecord 
 				exp = parsed
 			}
 		}
-		entries = append(entries, gateway.HashEntry{Hash: h, ExpiresAt: exp})
+		digest, hasDigest := gateway.ParseHashDigest(h)
+		entries = append(entries, gateway.HashEntry{
+			Hash:      h,
+			ExpiresAt: exp,
+			Digest:    digest,
+			HasDigest: hasDigest,
+		})
 	}
+	grafDigest, hasGrafDigest := gateway.ParseHashDigest(grafHash)
 	return gateway.TenantRecord{
-		Suspended:             suspended,
-		UserCredentialHashes:  entries,
-		GrafanaCredentialHash: grafHash,
+		Suspended:               suspended,
+		UserCredentialHashes:    entries,
+		GrafanaCredentialHash:   grafHash,
+		GrafanaCredentialDigest: grafDigest,
+		HasGrafanaDigest:        hasGrafDigest,
 	}
 }
 

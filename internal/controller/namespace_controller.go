@@ -25,8 +25,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	obs "github.com/scclabs/observability/api/v1alpha1"
@@ -130,10 +134,53 @@ func (r *NamespaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: o.GetNamespace()}}}
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&corev1.Namespace{}).
-		Watches(&obs.MetricsTenant{}, mapTenantToNS).
+		For(&corev1.Namespace{}, builder.WithPredicates(r.namespacePredicate())).
+		Watches(&obs.MetricsTenant{}, mapTenantToNS, builder.WithPredicates(tenantWatchPredicate())).
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: defaultMaxConcurrentRec}).
 		Named("namespace").
 		Complete(r)
+}
+
+func (r *NamespaceReconciler) namespacePredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return e.Object != nil &&
+				!isReservedNamespace(e.Object.GetName(), r.SystemNamespace) &&
+				e.Object.GetLabels()[LabelEnabled] == valueTrue
+		},
+		DeleteFunc:  func(_ event.DeleteEvent) bool { return false },
+		GenericFunc: func(_ event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			if isReservedNamespace(e.ObjectNew.GetName(), r.SystemNamespace) || !e.ObjectNew.GetDeletionTimestamp().IsZero() {
+				return false
+			}
+			if e.ObjectOld.GetLabels()[LabelEnabled] != e.ObjectNew.GetLabels()[LabelEnabled] {
+				return true
+			}
+			return e.ObjectNew.GetLabels()[LabelEnabled] == valueTrue &&
+				e.ObjectOld.GetAnnotations()[AnnotationGrafanaRole] != e.ObjectNew.GetAnnotations()[AnnotationGrafanaRole]
+		},
+	}
+}
+
+func tenantWatchPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(_ event.CreateEvent) bool { return false },
+		DeleteFunc:  func(_ event.DeleteEvent) bool { return true },
+		GenericFunc: func(_ event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldMT, ok1 := e.ObjectOld.(*obs.MetricsTenant)
+			newMT, ok2 := e.ObjectNew.(*obs.MetricsTenant)
+			if !ok1 || !ok2 {
+				return false
+			}
+			return oldMT.Labels[LabelAutoCreated] != newMT.Labels[LabelAutoCreated] ||
+				oldMT.Spec.Grafana.DefaultRole != newMT.Spec.Grafana.DefaultRole
+		},
+	}
 }
 
 func parseAnnotatedRole(raw string) obs.GrafanaRole {

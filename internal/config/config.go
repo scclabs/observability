@@ -20,6 +20,7 @@ package config
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -104,6 +105,12 @@ func Parse(raw []byte) (*Config, error) {
 
 	cfg.Gateway.InternalURL = strings.TrimRight(strings.TrimSpace(cfg.Gateway.InternalURL), "/")
 	cfg.Gateway.ExternalURL = strings.TrimRight(strings.TrimSpace(cfg.Gateway.ExternalURL), "/")
+	if err := validateOptionalHTTPURL("gateway.internalURL", cfg.Gateway.InternalURL); err != nil {
+		return nil, err
+	}
+	if err := validateOptionalHTTPURL("gateway.externalURL", cfg.Gateway.ExternalURL); err != nil {
+		return nil, err
+	}
 	if s := strings.TrimSpace(cfg.Gateway.RotationGracePeriod); s != "" {
 		d, err := time.ParseDuration(s)
 		if err != nil || d < 0 {
@@ -114,6 +121,12 @@ func Parse(raw []byte) (*Config, error) {
 
 	cfg.Grafana.AdminURL = strings.TrimRight(strings.TrimSpace(cfg.Grafana.AdminURL), "/")
 	cfg.Grafana.ExternalURL = strings.TrimRight(strings.TrimSpace(cfg.Grafana.ExternalURL), "/")
+	if err := validateOptionalHTTPURL("grafana.adminURL", cfg.Grafana.AdminURL); err != nil {
+		return nil, err
+	}
+	if err := validateOptionalHTTPURL("grafana.externalURL", cfg.Grafana.ExternalURL); err != nil {
+		return nil, err
+	}
 	cfg.Grafana.AdminSecretName = strings.TrimSpace(cfg.Grafana.AdminSecretName)
 	if strings.TrimSpace(cfg.Grafana.OrgPrefix) == "" {
 		cfg.Grafana.OrgPrefix = DefaultOrgPrefix
@@ -156,4 +169,15 @@ func Load(ctx context.Context, c client.Client, namespace, name string) (*Config
 		return nil, fmt.Errorf("get ConfigMap %s/%s: %w", namespace, name, err)
 	}
 	return Parse([]byte(cm.Data[DefaultConfigMapKey]))
+}
+
+func validateOptionalHTTPURL(field, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid %s %q: must be an http or https URL with host", field, raw)
+	}
+	return nil
 }
