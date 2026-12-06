@@ -19,6 +19,7 @@ package gateway
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -68,12 +69,13 @@ const (
 	parenExpr parenKind = iota
 	parenLabelList
 	parenWith
+	parenWithArgs
 )
 
 type parenFrame struct {
-	kind       parenKind
-	inWithLHS  bool
-	inWithArgs bool
+	kind      parenKind
+	inWithLHS bool
+	fnParams  map[string]struct{}
 }
 
 type promRewriter struct {
@@ -176,18 +178,34 @@ func (rw *promRewriter) walk() error {
 }
 
 func (rw *promRewriter) consumeWithBinding(tok promToken) bool {
-	if len(rw.stack) == 0 || rw.stack[len(rw.stack)-1].kind != parenWith {
+	if len(rw.stack) == 0 {
 		return false
 	}
 	top := &rw.stack[len(rw.stack)-1]
-	if tok.kind == tokComma && (len(rw.stack) == 1 || rw.stack[len(rw.stack)-2].kind != parenWith) {
+	if top.kind == parenWithArgs {
+		switch tok.kind {
+		case tokIdent:
+			parentWith := &rw.stack[len(rw.stack)-2]
+			if parentWith.fnParams == nil {
+				parentWith.fnParams = make(map[string]struct{}, 4)
+			}
+			parentWith.fnParams[rw.expr[tok.start:tok.end]] = struct{}{}
+			return true
+		case tokComma:
+			return true
+		}
+		return false
+	}
+	if top.kind != parenWith {
+		return false
+	}
+	if tok.kind == tokComma {
 		top.inWithLHS = true
-		top.inWithArgs = false
+		top.fnParams = nil
 		return true
 	}
 	if tok.kind == tokOp && top.inWithLHS && rw.expr[tok.start:tok.end] == "=" {
 		top.inWithLHS = false
-		top.inWithArgs = false
 		return true
 	}
 	if !top.inWithLHS {
@@ -201,13 +219,8 @@ func (rw *promRewriter) consumeWithBinding(tok promToken) bool {
 		rw.withVars[rw.expr[tok.start:tok.end]] = struct{}{}
 		return true
 	case tokLParen:
-		top.inWithArgs = true
+		rw.stack = append(rw.stack, parenFrame{kind: parenWithArgs})
 		return true
-	case tokRParen:
-		if top.inWithArgs {
-			top.inWithArgs = false
-			return true
-		}
 	}
 	return false
 }
@@ -238,9 +251,16 @@ func (rw *promRewriter) isBareMetricSelector(idx int) bool {
 	if _, bound := rw.withVars[word]; bound {
 		return false
 	}
+	for _, frame := range slices.Backward(rw.stack) {
+		if frame.kind == parenWith {
+			if _, isParam := frame.fnParams[word]; isParam {
+				return false
+			}
+		}
+	}
 	if idx > 0 {
 		pk := rw.toks[idx-1].kind
-		if (pk == tokRParen && rw.lastClosedParenKind != parenLabelList) || pk == tokRBrace || pk == tokRBracket || pk == tokAt {
+		if (pk == tokRParen && rw.lastClosedParenKind == parenExpr) || pk == tokRBrace || pk == tokRBracket || pk == tokAt {
 			return false
 		}
 	}
@@ -567,10 +587,10 @@ func isLabelListKeyword(word string) bool {
 
 func isPromKeyword(word string) bool {
 	switch strings.ToLower(word) {
-	case "and", "or", "unless",
+	case "and", "or", "unless", "atan2",
 		"by", "without",
 		"on", "ignoring", "group_left", "group_right",
-		"bool", "offset",
+		"bool", "offset", "limit",
 		"default", "if", "ifnot", "keep_metric_names",
 		"inf", "nan", "with":
 		return true

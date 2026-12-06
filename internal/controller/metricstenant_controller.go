@@ -134,14 +134,15 @@ func (r *MetricsTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	metricsURL := buildMetricsURL(cfg.Gateway.ExternalURL, mt.Namespace)
 	mt.Status.MetricsURL = metricsURL
 
-	userToken, rotated, err := r.ensureUserCredentialsSecret(ctx, mt, metricsURL)
+	userToken, rotated, secretExisted, err := r.ensureUserCredentialsSecret(ctx, mt, metricsURL)
 	if err != nil {
 		return r.failTenant(ctx, mt, "CredentialsSecretError", err)
 	}
 	mt.Status.CredentialsSecret = CredentialsSecretName
 
 	now := r.now()
-	hashes, nextExpiry := computeUserHashes(mt.Status.UserCredentialHashes, gateway.HashToken(userToken), rotated, now, cfg.GracePeriod())
+	rotatePending := rotated || (secretExisted && mt.Spec.RotateID != mt.Status.ActiveRotateID)
+	hashes, nextExpiry := computeUserHashes(mt.Status.UserCredentialHashes, gateway.HashToken(userToken), rotatePending, now, cfg.GracePeriod())
 	mt.Status.ActiveRotateID = mt.Spec.RotateID
 
 	grafHash, grafStatus, grafErr := r.reconcileGrafana(ctx, mt, ns, cfg)
@@ -230,12 +231,12 @@ func (r *MetricsTenantReconciler) canForceUnlockTerminatingNS(ctx context.Contex
 
 func (r *MetricsTenantReconciler) ensureUserCredentialsSecret(
 	ctx context.Context, mt *obs.MetricsTenant, metricsURL string,
-) (string, bool, error) {
+) (string, bool, bool, error) {
 	sec := &corev1.Secret{}
 	key := types.NamespacedName{Namespace: mt.Namespace, Name: CredentialsSecretName}
 	err := r.Get(ctx, key, sec)
 	if err != nil && !apierrors.IsNotFound(err) {
-		return "", false, err
+		return "", false, false, err
 	}
 
 	exists := err == nil
@@ -252,7 +253,7 @@ func (r *MetricsTenantReconciler) ensureUserCredentialsSecret(
 	if token == "" {
 		raw, randErr := randomHex(24)
 		if randErr != nil {
-			return "", false, randErr
+			return "", false, exists, randErr
 		}
 		token = gateway.UserTokenPrefix + raw
 		rotated = exists && rotateRequested
@@ -265,7 +266,7 @@ func (r *MetricsTenantReconciler) ensureUserCredentialsSecret(
 		"metricsURL":                []byte(metricsURL),
 	}
 	annotations := map[string]string{annotationSecretRotateID: mt.Spec.RotateID}
-	return token, rotated, r.reconcileOwnedSecret(ctx, mt, CredentialsSecretName, corev1.SecretTypeBasicAuth, sec, exists, desired, annotations)
+	return token, rotated, exists, r.reconcileOwnedSecret(ctx, mt, CredentialsSecretName, corev1.SecretTypeBasicAuth, sec, exists, desired, annotations)
 }
 
 func (r *MetricsTenantReconciler) reconcileOwnedSecret(

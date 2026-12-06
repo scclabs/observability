@@ -133,9 +133,34 @@ func TestEnforcePromQLTenant_RewriteAndAdversarialBypasses(t *testing.T) {
 			want: `with (x = rate(http_requests_total{namespace="team-a"}[5m])) sum(x) by (pod)`,
 		},
 		{
+			name: "MetricsQL with followed by bare metric",
+			in:   `with (x = 1) up`,
+			want: `with (x = 1) up{namespace="team-a"}`,
+		},
+		{
+			name: "MetricsQL with formal param does not leak to outer metric",
+			in:   `with (f(up) = 1) (up)`,
+			want: `with (f(up) = 1) (up{namespace="team-a"})`,
+		},
+		{
+			name: "MetricsQL with multi-arg template",
+			in:   `with (f(a, b) = a + b) f(up, down)`,
+			want: `with (f(a, b) = a + b) f(up{namespace="team-a"}, down{namespace="team-a"})`,
+		},
+		{
+			name: "MetricsQL with multi-arg template and subsequent binding",
+			in:   `with (f(a, b) = rate(a[5m]) + b, x = up) f(x, down)`,
+			want: `with (f(a, b) = rate(a[5m]) + b, x = up{namespace="team-a"}) f(x, down{namespace="team-a"})`,
+		},
+		{
 			name: "MetricsQL default and keep_metric_names",
 			in:   `(up default 0) keep_metric_names`,
 			want: `(up{namespace="team-a"} default 0) keep_metric_names`,
+		},
+		{
+			name: "atan2 and limit keywords",
+			in:   `(a atan2 b) limit 10`,
+			want: `(a{namespace="team-a"} atan2 b{namespace="team-a"}) limit 10`,
 		},
 	}
 
@@ -459,5 +484,28 @@ func TestAuthenticatorJWTHardeningAndSingleflight(t *testing.T) {
 	}
 	if jwksCalls.Load() != 1 {
 		t.Fatalf("expected 1 JWKS fetch, got %d", jwksCalls.Load())
+	}
+
+	// 4. Singleflight detaches caller ctx cancellation so a cancelled waiter does not abort coalesced callers.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	var wgDetached sync.WaitGroup
+	errCh := make(chan error, 2)
+	wgDetached.Go(func() {
+		_, e := auth.Authenticate(cancelCtx, ExtractedCredential{Token: "kp_detach_token"}, "team-a")
+		errCh <- e
+	})
+	wgDetached.Go(func() {
+		time.Sleep(2 * time.Millisecond)
+		_, e := auth.Authenticate(context.Background(), ExtractedCredential{Token: "kp_detach_token"}, "team-a")
+		errCh <- e
+	})
+	time.Sleep(4 * time.Millisecond)
+	cancel()
+	wgDetached.Wait()
+	close(errCh)
+	for e := range errCh {
+		if e != nil {
+			t.Fatalf("coalesced caller failed after peer ctx cancel: %v", e)
+		}
 	}
 }

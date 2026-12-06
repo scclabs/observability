@@ -96,7 +96,26 @@ func TestGrafanaClientSecurityGuards(t *testing.T) {
 		t.Fatal("expected error when removing user from Main Org fails")
 	}
 
-	// 3. Paginated folder check catches stale obs-ns-* marker on page 2.
+	// 3. DeleteLocalUser refuses to delete a Grafana Server Admin user.
+	isAdminUser = true
+	if err := cl.DeleteLocalUser(t.Context(), "ns-team-a"); err == nil {
+		t.Fatal("expected DeleteLocalUser to refuse deleting Grafana Server Admin user")
+	}
+
+	// 4. NewClient reuses shared default HTTP client/transport when httpClient == nil.
+	c1, err := NewClient(srv.URL, "admin", "secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := NewClient(srv.URL, "admin", "secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.httpClient != c2.httpClient || c1.httpClient.Transport != c2.httpClient.Transport {
+		t.Fatal("expected NewClient(nil) to reuse shared default HTTPClient and Transport")
+	}
+
+	// 5. Paginated folder check catches stale obs-ns-* marker on page 2.
 	var conflictErr *OrgUIDConflictError
 	if _, err := cl.EnsureOrg(t.Context(), "ns:paginated", "new-ns-uid", false); !errors.As(err, &conflictErr) {
 		t.Fatalf("expected OrgUIDConflictError across >200 folders, got %v", err)

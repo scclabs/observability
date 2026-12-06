@@ -49,6 +49,7 @@ const (
 	minJWKSRefreshGap          = 10 * time.Second
 	maxAuthCacheEntries        = 4096
 	negativeCacheTTL           = 5 * time.Second
+	authRPCTimeout             = 5 * time.Second
 	jwtClockSkewSeconds        = 30
 
 	msgInvalidOrExpiredCred = "invalid or expired credential"
@@ -390,7 +391,9 @@ func (a *Authenticator) verifyServiceAccountJWT(ctx context.Context, token, path
 			return entry.id, nil
 		}
 
-		saNS, saName, revErr := a.reviewer.ReviewServiceAccount(ctx, token)
+		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), authRPCTimeout)
+		defer cancel()
+		saNS, saName, revErr := a.reviewer.ReviewServiceAccount(rpcCtx, token)
 		if revErr != nil {
 			if ae, ok := errors.AsType[*AuthError](revErr); ok {
 				a.storeCache(cacheKey, &cachedAuth{err: ae, expiresAt: nowInner.Add(min(negativeCacheTTL, a.cacheTTL))})
@@ -529,7 +532,9 @@ func (a *Authenticator) verifyKubeportCredential(ctx context.Context, token, pat
 		q.Set("require_namespace", "true")
 		verifyURL := a.kubeportURL + "/v1/auth/verify?" + q.Encode()
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, verifyURL, http.NoBody)
+		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), authRPCTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(rpcCtx, http.MethodGet, verifyURL, http.NoBody)
 		if err != nil {
 			return Identity{}, err
 		}
@@ -674,7 +679,9 @@ func (a *Authenticator) refreshJWKS(ctx context.Context, haveKey bool) error {
 		a.jwksLastRefresh = now
 		a.jwksMu.Unlock()
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.kubeportURL+"/.well-known/jwks.json", http.NoBody)
+		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), authRPCTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(rpcCtx, http.MethodGet, a.kubeportURL+"/.well-known/jwks.json", http.NoBody)
 		if err != nil {
 			return nil, err
 		}
