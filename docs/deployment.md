@@ -16,6 +16,7 @@
 | `gateway.auth.crdCredentials` | `true` | 启用原生 `MetricsTenant` 哈希鉴权 |
 | `gateway.auth.k8sTokenReview` | `false` | 启用集群内 ServiceAccount `TokenReview` 鉴权 |
 | `gateway.auth.kubeport.url` | `""` | 可选 `kp-apiserver` 地址（未设时自动回退读取 `global.kubeport.apiserverURL`） |
+| `gateway.auth.kubeport.cacheTTL` | `"30s"` | `/v1/auth/verify` 与 `TokenReview` 缓存 TTL（`--auth-cache-ttl`） |
 | `gateway.httpRoute.*` | `enabled=false` | 通过 Gateway API `HTTPRoute` 暴露网关 |
 | `gateway.ingress.*` | `enabled=false` | 通过 Kubernetes `Ingress` 暴露网关 |
 | `grafana.*` | `enabled=false` | 托管多租户 Grafana 自动编排配置，详见 [grafana.md](./grafana.md) |

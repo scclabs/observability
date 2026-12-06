@@ -87,6 +87,7 @@ var _ = BeforeSuite(func() {
 
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
+		Cache:   ManagerCacheOptions(testSystemNamespace),
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).NotTo(HaveOccurred())
@@ -98,6 +99,7 @@ var _ = BeforeSuite(func() {
 
 	Expect((&MetricsTenantReconciler{
 		Client:          mgr.GetClient(),
+		APIReader:       mgr.GetAPIReader(),
 		Scheme:          mgr.GetScheme(),
 		ConfigNamespace: testSystemNamespace,
 		ConfigName:      testConfigMapName,

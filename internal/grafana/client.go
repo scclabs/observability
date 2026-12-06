@@ -52,6 +52,16 @@ var (
 	ErrMainOrgForbidden = errors.New("grafana: refusing to operate on Main Org (orgID <= 1)")
 	// ErrAdminRoleForbidden guards against granting tenant users Org Admin privileges.
 	ErrAdminRoleForbidden = errors.New("grafana: tenant role must be Viewer or Editor; Admin is forbidden")
+
+	defaultHTTPTransport = &http.Transport{
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	defaultHTTPClient = &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: defaultHTTPTransport,
+	}
 )
 
 // OrgUIDConflictError indicates a retained Grafana Org belongs to a previous Namespace UID.
@@ -90,11 +100,15 @@ func NewClient(baseURL, adminUser, adminPass string, httpClient *http.Client) (*
 	if base == "" {
 		return nil, errors.New("grafana: baseURL is required")
 	}
+	u, err := url.Parse(base)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("grafana: invalid baseURL %q", base)
+	}
 	if strings.TrimSpace(adminUser) == "" || adminPass == "" {
 		return nil, errors.New("grafana: admin credentials are required")
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
+		httpClient = defaultHTTPClient
 	}
 	return &Client{
 		baseURL:    base,
@@ -164,37 +178,47 @@ func (c *Client) ensureNamespaceMarker(ctx context.Context, orgID int64, orgName
 	}
 	wantUID := markerUIDForNamespace(namespaceUID)
 
-	var folders []struct {
-		UID   string `json:"uid"`
-		Title string `json:"title"`
-	}
-	st, err := c.doJSON(ctx, orgID, http.MethodGet, "/api/folders?limit=200", nil, &folders)
-	if err != nil {
-		return err
-	}
-	if st != http.StatusOK {
-		return fmt.Errorf("grafana: list folders in org %d returned HTTP %d", orgID, st)
-	}
-
+	const pageLimit = 200
+	const maxPages = 50
 	hasWant := false
-	for _, f := range folders {
-		if f.UID == wantUID {
-			hasWant = true
-			continue
+	for page := 1; page <= maxPages; page++ {
+		var folders []struct {
+			UID   string `json:"uid"`
+			Title string `json:"title"`
 		}
-		if strings.HasPrefix(f.UID, markerFolderPrefix) {
-			if !allowAdopt {
-				return &OrgUIDConflictError{
-					OrgName:      orgName,
-					OrgID:        orgID,
-					ExistingMark: f.UID,
-					ExpectedMark: wantUID,
+		st, err := c.doJSON(ctx, orgID, http.MethodGet, fmt.Sprintf("/api/folders?limit=%d&page=%d", pageLimit, page), nil, &folders)
+		if err != nil {
+			return err
+		}
+		if st != http.StatusOK {
+			return fmt.Errorf("grafana: list folders in org %d returned HTTP %d", orgID, st)
+		}
+
+		for _, f := range folders {
+			if f.UID == wantUID {
+				hasWant = true
+				continue
+			}
+			if strings.HasPrefix(f.UID, markerFolderPrefix) {
+				if !allowAdopt {
+					return &OrgUIDConflictError{
+						OrgName:      orgName,
+						OrgID:        orgID,
+						ExistingMark: f.UID,
+						ExpectedMark: wantUID,
+					}
+				}
+				delSt, delErr := c.doJSON(ctx, orgID, http.MethodDelete, "/api/folders/"+url.PathEscape(f.UID), nil, nil)
+				if delErr != nil {
+					return delErr
+				}
+				if delSt != http.StatusOK && delSt != http.StatusNotFound {
+					return fmt.Errorf("grafana: delete stale marker folder %q in org %d returned HTTP %d", f.UID, orgID, delSt)
 				}
 			}
-			_, delErr := c.doJSON(ctx, orgID, http.MethodDelete, "/api/folders/"+url.PathEscape(f.UID), nil, nil)
-			if delErr != nil {
-				return delErr
-			}
+		}
+		if len(folders) < pageLimit {
+			break
 		}
 	}
 	if hasWant {
@@ -244,6 +268,7 @@ func (c *Client) EnsurePrometheusDataSource(ctx context.Context, orgID int64, me
 
 	var existing struct {
 		ID        int64          `json:"id"`
+		Type      string         `json:"type"`
 		URL       string         `json:"url"`
 		Access    string         `json:"access"`
 		IsDefault bool           `json:"isDefault"`
@@ -268,10 +293,14 @@ func (c *Client) EnsurePrometheusDataSource(ctx context.Context, orgID int64, me
 		return fmt.Errorf("grafana: get datasource in org %d returned HTTP %d", orgID, st)
 	}
 
-	if existing.URL == metricsURL &&
+	manageAlerts, hasManageAlerts := existing.JSONData["manageAlerts"].(bool)
+	if (existing.Type == "" || existing.Type == "prometheus") &&
+		existing.URL == metricsURL &&
 		existing.Access == "proxy" &&
 		existing.IsDefault &&
 		existing.ReadOnly &&
+		existing.JSONData["httpMethod"] == "POST" &&
+		hasManageAlerts && !manageAlerts &&
 		existing.JSONData["httpHeaderName1"] == "Authorization" &&
 		existing.JSONData["obsTokenHash"] == tokenFP {
 		return nil
@@ -391,7 +420,8 @@ func (c *Client) EnsureLocalUser(ctx context.Context, orgID int64, login, passwo
 	}
 
 	var user struct {
-		ID int64 `json:"id"`
+		ID             int64 `json:"id"`
+		IsGrafanaAdmin bool  `json:"isGrafanaAdmin"`
 	}
 	st, err := c.doJSON(ctx, 0, http.MethodGet, "/api/users/lookup?loginOrEmail="+url.QueryEscape(login), nil, &user)
 	if err != nil {
@@ -416,6 +446,9 @@ func (c *Client) EnsureLocalUser(ctx context.Context, orgID int64, login, passwo
 		}
 		user.ID = created.ID
 	case http.StatusOK:
+		if user.IsGrafanaAdmin {
+			return fmt.Errorf("grafana: refusing to manage Grafana Server Admin user %q", login)
+		}
 		if syncPassword {
 			pwSt, pwErr := c.doJSON(ctx, 0, http.MethodPut, fmt.Sprintf("/api/admin/users/%d/password", user.ID), map[string]any{
 				"password": password,
@@ -476,7 +509,13 @@ func (c *Client) EnsureLocalUser(ctx context.Context, orgID int64, login, passwo
 	}
 
 	// Remove default Main Org (ID 1) membership after binding to the tenant Org.
-	_, _ = c.doJSON(ctx, 0, http.MethodDelete, fmt.Sprintf("/api/orgs/1/users/%d", user.ID), nil, nil)
+	rmSt, rmErr := c.doJSON(ctx, 0, http.MethodDelete, fmt.Sprintf("/api/orgs/1/users/%d", user.ID), nil, nil)
+	if rmErr != nil {
+		return rmErr
+	}
+	if rmSt != http.StatusOK && rmSt != http.StatusNotFound {
+		return fmt.Errorf("grafana: remove user %q from Main Org returned HTTP %d", login, rmSt)
+	}
 	_, _ = c.doJSON(ctx, 0, http.MethodPost, fmt.Sprintf("/api/users/%d/using/%d", user.ID, orgID), nil, nil)
 	return nil
 }
@@ -487,7 +526,8 @@ func (c *Client) DeleteLocalUser(ctx context.Context, login string) error {
 		return nil
 	}
 	var user struct {
-		ID int64 `json:"id"`
+		ID             int64 `json:"id"`
+		IsGrafanaAdmin bool  `json:"isGrafanaAdmin"`
 	}
 	st, err := c.doJSON(ctx, 0, http.MethodGet, "/api/users/lookup?loginOrEmail="+url.QueryEscape(login), nil, &user)
 	if err != nil || st == http.StatusNotFound {
@@ -495,6 +535,9 @@ func (c *Client) DeleteLocalUser(ctx context.Context, login string) error {
 	}
 	if st != http.StatusOK {
 		return fmt.Errorf("grafana: lookup user %q for deletion returned HTTP %d", login, st)
+	}
+	if user.IsGrafanaAdmin {
+		return fmt.Errorf("grafana: refusing to delete Grafana Server Admin user %q", login)
 	}
 	delSt, err := c.doJSON(ctx, 0, http.MethodDelete, fmt.Sprintf("/api/admin/users/%d", user.ID), nil, nil)
 	if err != nil || delSt == http.StatusNotFound || delSt == http.StatusOK {
