@@ -77,11 +77,12 @@ type Config struct {
 	Grafana GrafanaConfig `json:"grafana,omitzero"`
 
 	graceDuration time.Duration
+	graceSet      bool
 }
 
 // GracePeriod returns the parsed credential rotation grace period.
 func (c *Config) GracePeriod() time.Duration {
-	if c == nil || c.graceDuration <= 0 {
+	if c == nil || (!c.graceSet && c.graceDuration <= 0) {
 		return DefaultRotationGracePeriod
 	}
 	return c.graceDuration
@@ -117,6 +118,7 @@ func Parse(raw []byte) (*Config, error) {
 			return nil, fmt.Errorf("invalid gateway.rotationGracePeriod %q", s)
 		}
 		cfg.graceDuration = d
+		cfg.graceSet = true
 	}
 
 	cfg.Grafana.AdminURL = strings.TrimRight(strings.TrimSpace(cfg.Grafana.AdminURL), "/")

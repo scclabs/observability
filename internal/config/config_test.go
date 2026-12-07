@@ -74,4 +74,13 @@ grafana:
 	if cfg.Gateway.InternalURL != "http://obs-gateway.observability-system.svc:80" {
 		t.Fatalf("InternalURL trailing slash not trimmed: %q", cfg.Gateway.InternalURL)
 	}
+
+	// Explicit 0s grace period disables the rotation grace window instead of falling back to 5m.
+	zeroGrace, err := Parse([]byte("gateway:\n  rotationGracePeriod: 0s\n"))
+	if err != nil {
+		t.Fatalf("Parse(rotationGracePeriod: 0s) failed: %v", err)
+	}
+	if zeroGrace.GracePeriod() != 0 {
+		t.Fatalf("GracePeriod = %s, want 0s", zeroGrace.GracePeriod())
+	}
 }
