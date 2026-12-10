@@ -36,7 +36,8 @@ help: ## Display this help.
 
 .PHONY: manifests
 manifests: controller-gen ## Generate CRD and RBAC manifests and sync into charts/observability/templates/crd.yaml.
-	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd paths="./..." output:crd:artifacts:config=config/crd/bases output:rbac:artifacts:config=config/rbac
+	"$(CONTROLLER_GEN)" crd paths="./api/..." output:crd:artifacts:config=config/crd/bases
+	"$(CONTROLLER_GEN)" rbac:roleName=manager-role paths="./internal/controller/..." output:rbac:artifacts:config=config/rbac
 	@awk 'FNR==1 && NR!=1 {print "---"} {print}' config/crd/bases/*.yaml > charts/observability/templates/crd.yaml
 
 .PHONY: generate
@@ -54,6 +55,10 @@ vet: ## Run go vet against code.
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter.
 	"$(GOLANGCI_LINT)" run
+
+.PHONY: verify
+verify: ## Run security red-line, decoupling, and RBAC consistency checks.
+	bash hack/verify-consistency.sh
 
 .PHONY: lint-fix
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes.

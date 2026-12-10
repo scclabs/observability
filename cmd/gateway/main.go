@@ -98,21 +98,25 @@ func main() {
 			"kubeconfig", envStr("KUBECONFIG", ""),
 			"Optional kubeconfig path (defaults to in-cluster config)",
 		)
-		kubeportURL = flag.String(
-			"kubeport-url", envStr("OBS_GATEWAY_KUBEPORT_URL", ""),
-			"Optional kp-apiserver base URL for /v1/auth/verify and JWKS",
+		jwtJWKSURL = flag.String(
+			"jwt-jwks-url", envStr("OBS_GATEWAY_JWT_JWKS_URL", ""),
+			"Optional standard Ed25519 (EdDSA) JWKS URL for JWT authentication",
 		)
 		expectedAudience = flag.String(
-			"expected-audience", envStr("OBS_GATEWAY_EXPECTED_AUDIENCE", "metrics"),
-			"Expected aud claim on KubePort STS JWTs",
+			"jwt-audience", envStr("OBS_GATEWAY_JWT_AUDIENCE", "metrics"),
+			"Expected aud claim on EdDSA JWTs",
 		)
 		requiredScope = flag.String(
-			"required-scope", envStr("OBS_GATEWAY_REQUIRED_SCOPE", "metrics:read"),
-			"Required scope on KubePort STS JWTs and kp_* API keys",
+			"jwt-scope", envStr("OBS_GATEWAY_JWT_SCOPE", "metrics:read"),
+			"Required scope on EdDSA JWTs",
+		)
+		namespaceClaim = flag.String(
+			"jwt-namespace-claim", envStr("OBS_GATEWAY_JWT_NAMESPACE_CLAIM", "namespace"),
+			"JWT claim name carrying the authorized namespace",
 		)
 		authCacheTTL = flag.Duration(
 			"auth-cache-ttl", envDur("OBS_GATEWAY_AUTH_CACHE_TTL", 30*time.Second),
-			"Cache TTL for /v1/auth/verify and TokenReview responses",
+			"Cache TTL for TokenReview responses",
 		)
 		maxRange = flag.Duration(
 			"max-range", envDur("OBS_GATEWAY_MAX_RANGE", 14*24*time.Hour),
@@ -212,9 +216,10 @@ func main() {
 		Store:            store,
 		ViewStore:        viewStore,
 		Reviewer:         reviewer,
-		KubeportURL:      *kubeportURL,
+		JWKSURL:          *jwtJWKSURL,
 		ExpectedAudience: *expectedAudience,
 		RequiredScope:    *requiredScope,
+		NamespaceClaim:   *namespaceClaim,
 		CacheTTL:         *authCacheTTL,
 		Metrics:          metrics,
 	})
@@ -292,7 +297,7 @@ func main() {
 		"tracesUpstream", *tracesUpstreamURL,
 		"crdCredentials", *crdCredentials,
 		"k8sTokenReview", *k8sTokenReview,
-		"kubeport", *kubeportURL,
+		"jwtJWKS", *jwtJWKSURL,
 		"defaultQPS", *defaultQPS,
 		"version", version.Version,
 		"commit", version.Commit,

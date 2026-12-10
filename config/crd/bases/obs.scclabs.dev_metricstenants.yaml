@@ -405,12 +405,17 @@ spec:
                   properties:
                     expiresAt:
                       description: expiresAt bounds grace-period validity for rotated-out
-                        keys; nil means the active primary key.
+                        keys; nil means the active key.
                       format: date-time
                       type: string
                     hash:
                       description: hash is the hex-encoded SHA-256 digest prefixed
                         with "sha256:".
+                      type: string
+                    keyID:
+                      description: |-
+                        keyID identifies the logical credential slot ("primary" or "extra:<name>") so each
+                        credential maintains its own independent rotation grace period.
                       type: string
                   required:
                   - hash

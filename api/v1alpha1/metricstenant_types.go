@@ -168,9 +168,13 @@ type MetricsTenantSpec struct {
 
 // CredentialHashEntry stores a single SHA-256 credential digest verified by observability-gateway.
 type CredentialHashEntry struct {
+	// keyID identifies the logical credential slot ("primary" or "extra:<name>") so each
+	// credential maintains its own independent rotation grace period.
+	// +optional
+	KeyID string `json:"keyID,omitempty"`
 	// hash is the hex-encoded SHA-256 digest prefixed with "sha256:".
 	Hash string `json:"hash"`
-	// expiresAt bounds grace-period validity for rotated-out keys; nil means the active primary key.
+	// expiresAt bounds grace-period validity for rotated-out keys; nil means the active key.
 	// +optional
 	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
 }

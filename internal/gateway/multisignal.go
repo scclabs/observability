@@ -18,8 +18,6 @@ package gateway
 
 import (
 	"fmt"
-	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -49,7 +47,7 @@ func isAllowedTracesRoute(method, apiPath string) bool {
 		return false
 	}
 	switch apiPath {
-	case "/api/search",
+	case pathAPITracesSearch,
 		"/api/search/tags",
 		"/api/echo":
 		return true
@@ -76,35 +74,9 @@ func isValidTraceTagName(name string) bool {
 }
 
 func (g *Gateway) prepareLogsUpstreamParams(r *http.Request, apiPath, ns string) (preparedUpstream, error) {
-	q, err := url.ParseQuery(r.URL.RawQuery)
+	q, form, isFormPOST, err := parseQueryAndForm(r)
 	if err != nil {
-		return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: msgInvalidURLQuery}
-	}
-	var form url.Values
-	isFormPOST := false
-	if r.Method == http.MethodPost {
-		ct := strings.TrimSpace(r.Header.Get("Content-Type"))
-		if ct != "" {
-			mediaType, _, mimeErr := mime.ParseMediaType(ct)
-			if mimeErr != nil || mediaType != "application/x-www-form-urlencoded" {
-				return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: msgPostMustBeForm}
-			}
-			isFormPOST = true
-		}
-		if isFormPOST && r.Body != nil {
-			rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, maxFormBodyBytes+1))
-			if readErr != nil {
-				return preparedUpstream{}, fmt.Errorf("read request body: %w", readErr)
-			}
-			if len(rawBody) > maxFormBodyBytes {
-				return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: "request body exceeds 1 MiB limit"}
-			}
-			parsed, parseErr := url.ParseQuery(string(rawBody))
-			if parseErr != nil {
-				return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: "invalid form body parameters"}
-			}
-			form = parsed
-		}
+		return preparedUpstream{}, err
 	}
 
 	// Strip all client-supplied extra_* and _stream_filter parameters before injecting tenant filter.
@@ -130,7 +102,8 @@ func (g *Gateway) prepareLogsUpstreamParams(r *http.Request, apiPath, ns string)
 
 func stripLogsExtraParams(vals url.Values) {
 	for k := range vals {
-		if hasPrefixFold(k, "extra_") || strings.EqualFold(k, "_stream_filter") {
+		if hasPrefixFold(k, "extra_") || strings.EqualFold(k, "_stream_filter") ||
+			strings.EqualFold(k, "accountid") || strings.EqualFold(k, "projectid") {
 			vals.Del(k)
 		}
 	}
@@ -142,19 +115,16 @@ func (g *Gateway) prepareTracesUpstreamParams(r *http.Request, apiPath, ns strin
 		return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: msgInvalidURLQuery}
 	}
 	if rawQ := strings.TrimSpace(q.Get("q")); rawQ != "" {
-		// Reject any explicit cross-namespace TraceQL filter attempt and wrap with namespace scope.
-		lower := strings.ToLower(rawQ)
-		if strings.Contains(lower, "namespace") && !strings.Contains(rawQ, fmt.Sprintf(`"%s"`, ns)) {
-			return preparedUpstream{}, &QueryError{Status: http.StatusForbidden, Message: "cross-namespace TraceQL selector is forbidden"}
+		if err := validateTraceQLQuery(rawQ); err != nil {
+			return preparedUpstream{}, err
 		}
 		q.Set("q", fmt.Sprintf(`{ resource.k8s.namespace.name = %q } && (%s)`, ns, rawQ))
-	} else if apiPath == "/api/search" {
+	} else if apiPath == pathAPITracesSearch {
 		q.Set("q", fmt.Sprintf(`{ resource.k8s.namespace.name = %q }`, ns))
 	}
-	// Strip any client-supplied tags containing k8s.namespace.name or namespace to avoid bypass.
+	// Strip/reject any client-supplied tags containing namespace to prevent bypass.
 	if tags := strings.TrimSpace(q.Get("tags")); tags != "" {
-		lower := strings.ToLower(tags)
-		if strings.Contains(lower, "namespace") {
+		if strings.Contains(strings.ToLower(tags), "namespace") {
 			return preparedUpstream{}, &QueryError{Status: http.StatusForbidden, Message: "custom namespace tag filter is forbidden"}
 		}
 	}
@@ -162,4 +132,72 @@ func (g *Gateway) prepareTracesUpstreamParams(r *http.Request, apiPath, ns strin
 		apiPath:  apiPath,
 		rawQuery: q.Encode(),
 	}, nil
+}
+
+// validateTraceQLQuery performs lexical and delimiter-balance validation on user TraceQL:
+// 1) Rejects any occurrence of "namespace" (quoted or unquoted) so the gateway exclusively owns namespace scoping.
+// 2) Rejects unbalanced parentheses, braces, or unterminated string literals (preventing outer && (...) escape).
+// 3) Rejects top-level logical OR ("||") outside grouping to prevent precedence bypass.
+func validateTraceQLQuery(rawQ string) error {
+	const maxTraceQLLen = 16 << 10
+	if len(rawQ) > maxTraceQLLen {
+		return &QueryError{Status: http.StatusBadRequest, Message: "TraceQL query exceeds maximum length"}
+	}
+	if strings.Contains(strings.ToLower(rawQ), "namespace") {
+		return &QueryError{Status: http.StatusForbidden, Message: "custom namespace selector in TraceQL is forbidden"}
+	}
+	parenDepth := 0
+	braceDepth := 0
+	n := len(rawQ)
+	for i := 0; i < n; i++ {
+		c := rawQ[i]
+		switch c {
+		case '"', '\'':
+			quote := c
+			i++
+			closed := false
+			for i < n {
+				if rawQ[i] == '\\' {
+					i += 2
+					continue
+				}
+				if rawQ[i] == quote {
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return &QueryError{Status: http.StatusBadRequest, Message: "unterminated string literal in TraceQL"}
+			}
+		case '`':
+			rel := strings.IndexByte(rawQ[i+1:], '`')
+			if rel < 0 {
+				return &QueryError{Status: http.StatusBadRequest, Message: "unterminated raw string literal in TraceQL"}
+			}
+			i += rel + 1
+		case '(':
+			parenDepth++
+		case ')':
+			parenDepth--
+			if parenDepth < 0 {
+				return &QueryError{Status: http.StatusBadRequest, Message: "unbalanced ')' in TraceQL"}
+			}
+		case '{':
+			braceDepth++
+		case '}':
+			braceDepth--
+			if braceDepth < 0 {
+				return &QueryError{Status: http.StatusBadRequest, Message: "unbalanced '}' in TraceQL"}
+			}
+		case '|':
+			if parenDepth == 0 && braceDepth == 0 && i+1 < n && rawQ[i+1] == '|' {
+				return &QueryError{Status: http.StatusForbidden, Message: "top-level '||' in TraceQL is forbidden"}
+			}
+		}
+	}
+	if parenDepth != 0 || braceDepth != 0 {
+		return &QueryError{Status: http.StatusBadRequest, Message: "unclosed '(' or '{' in TraceQL"}
+	}
+	return nil
 }

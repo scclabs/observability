@@ -22,6 +22,17 @@ import (
 	"time"
 )
 
+const numLimiterShards = 256
+
+func shardIndex(key string) uint8 {
+	var h uint64 = 14695981039346656037
+	for i := range len(key) {
+		h ^= uint64(key[i])
+		h *= 1099511628211
+	}
+	return uint8(h ^ (h >> 32))
+}
+
 type tokenBucket struct {
 	key        string
 	tokens     float64
@@ -29,23 +40,32 @@ type tokenBucket struct {
 	elem       *list.Element
 }
 
-// rateLimiter enforces bounded-memory per-tenant/view QPS token buckets using stdlib only.
-type rateLimiter struct {
+type rateShard struct {
 	mu      sync.Mutex
 	maxKeys int
 	buckets map[string]*tokenBucket
 	lru     *list.List
 }
 
+// rateLimiter enforces 256-sharded bounded-memory per-tenant/view QPS token buckets using stdlib only.
+type rateLimiter struct {
+	shards [numLimiterShards]rateShard
+}
+
 func newRateLimiter(maxKeys int) *rateLimiter {
 	if maxKeys <= 0 {
 		maxKeys = maxTrackedNamespaces
 	}
-	return &rateLimiter{
-		maxKeys: maxKeys,
-		buckets: make(map[string]*tokenBucket, 64),
-		lru:     list.New(),
+	perShard := max(maxKeys/numLimiterShards, 16)
+	rl := &rateLimiter{}
+	for i := range numLimiterShards {
+		rl.shards[i] = rateShard{
+			maxKeys: perShard,
+			buckets: make(map[string]*tokenBucket, 4),
+			lru:     list.New(),
+		}
 	}
+	return rl
 }
 
 // Allow consumes one token for key at the given qps/burst limit.
@@ -61,29 +81,30 @@ func (rl *rateLimiter) Allow(key string, qps, burst int, now time.Time) bool {
 		burst = 1
 	}
 
-	rl.mu.Lock()
-	defer rl.mu.Unlock()
+	sh := &rl.shards[shardIndex(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	tb, ok := rl.buckets[key]
+	tb, ok := sh.buckets[key]
 	if !ok {
-		for len(rl.buckets) >= rl.maxKeys {
-			back := rl.lru.Back()
+		for len(sh.buckets) >= sh.maxKeys {
+			back := sh.lru.Back()
 			if back == nil {
 				break
 			}
 			old := back.Value.(*tokenBucket)
-			delete(rl.buckets, old.key)
-			rl.lru.Remove(back)
+			delete(sh.buckets, old.key)
+			sh.lru.Remove(back)
 		}
 		tb = &tokenBucket{
 			key:        key,
 			tokens:     float64(burst),
 			lastRefill: now,
 		}
-		tb.elem = rl.lru.PushFront(tb)
-		rl.buckets[key] = tb
+		tb.elem = sh.lru.PushFront(tb)
+		sh.buckets[key] = tb
 	} else {
-		rl.lru.MoveToFront(tb.elem)
+		sh.lru.MoveToFront(tb.elem)
 		elapsed := now.Sub(tb.lastRefill).Seconds()
 		if elapsed > 0 {
 			tb.tokens += elapsed * float64(qps)
@@ -99,4 +120,43 @@ func (rl *rateLimiter) Allow(key string, qps, burst int, now time.Time) bool {
 	}
 	tb.tokens -= 1.0
 	return true
+}
+
+type concShard struct {
+	mu     sync.Mutex
+	inFlgt map[string]int
+}
+
+// concurrencyLimiter enforces 256-sharded per-tenant/view concurrent in-flight query limits.
+type concurrencyLimiter struct {
+	shards [numLimiterShards]concShard
+}
+
+func newConcurrencyLimiter() *concurrencyLimiter {
+	cl := &concurrencyLimiter{}
+	for i := range numLimiterShards {
+		cl.shards[i].inFlgt = make(map[string]int, 4)
+	}
+	return cl
+}
+
+func (c *concurrencyLimiter) Acquire(key string, limit int) bool {
+	sh := &c.shards[shardIndex(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if sh.inFlgt[key] >= limit {
+		return false
+	}
+	sh.inFlgt[key]++
+	return true
+}
+
+func (c *concurrencyLimiter) Release(key string) {
+	sh := &c.shards[shardIndex(key)]
+	sh.mu.Lock()
+	sh.inFlgt[key]--
+	if sh.inFlgt[key] <= 0 {
+		delete(sh.inFlgt, key)
+	}
+	sh.mu.Unlock()
 }

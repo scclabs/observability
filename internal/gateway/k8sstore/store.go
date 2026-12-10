@@ -41,6 +41,13 @@ import (
 
 const singletonName = "default"
 
+// compactTenant wraps a pre-parsed TenantRecord with minimal metav1.ObjectMeta so
+// the Informer cache never retains duplicate full unstructured.Unstructured maps.
+type compactTenant struct {
+	metav1.ObjectMeta
+	rec gateway.TenantRecord
+}
+
 // Store caches non-sensitive credential SHA-256 digests and effective limits from MetricsTenant/default objects.
 type Store struct {
 	informer cache.SharedIndexInformer
@@ -65,7 +72,7 @@ func New(dyn dynamic.Interface, resync time.Duration) *Store {
 		},
 	)
 	inf := factory.ForResource(gvr).Informer()
-	_ = inf.SetTransform(stripTenantTransform)
+	_ = inf.SetTransform(compactTenantTransform)
 	s := &Store{
 		informer: inf,
 		records:  map[string]gateway.TenantRecord{},
@@ -78,28 +85,19 @@ func New(dyn dynamic.Interface, resync time.Duration) *Store {
 	return s
 }
 
-func stripTenantTransform(obj any) (any, error) {
+func compactTenantTransform(obj any) (any, error) {
 	u, ok := obj.(*unstructured.Unstructured)
 	if !ok {
 		return obj, nil
 	}
-	u.SetManagedFields(nil)
-	u.SetAnnotations(nil)
-	u.SetLabels(nil)
-	u.SetFinalizers(nil)
-	u.SetOwnerReferences(nil)
-	if status, ok := u.Object["status"].(map[string]any); ok {
-		delete(status, "conditions")
-		delete(status, "grafana")
-		delete(status, "metricsURL")
-		delete(status, "logsURL")
-		delete(status, "tracesURL")
-		delete(status, "credentialsSecret")
-		delete(status, "activeRotateID")
-		delete(status, "observedGeneration")
-		delete(status, "extraCredentials")
-	}
-	return u, nil
+	return &compactTenant{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       u.GetNamespace(),
+			Name:            u.GetName(),
+			ResourceVersion: u.GetResourceVersion(),
+		},
+		rec: parseUnstructuredTenant(u),
+	}, nil
 }
 
 // Start runs the informer until ctx is cancelled.
@@ -129,26 +127,41 @@ func (s *Store) LookupTenant(namespace string) (gateway.TenantRecord, bool) {
 }
 
 func (s *Store) upsert(obj any) {
-	u, ok := obj.(*unstructured.Unstructured)
-	if !ok || u.GetName() != singletonName || u.GetNamespace() == "" {
-		return
+	switch t := obj.(type) {
+	case *compactTenant:
+		if t.Name != singletonName || t.Namespace == "" {
+			return
+		}
+		s.mu.Lock()
+		s.records[t.Namespace] = t.rec
+		s.mu.Unlock()
+	case *unstructured.Unstructured:
+		if t.GetName() != singletonName || t.GetNamespace() == "" {
+			return
+		}
+		rec := parseUnstructuredTenant(t)
+		s.mu.Lock()
+		s.records[t.GetNamespace()] = rec
+		s.mu.Unlock()
 	}
-	rec := parseUnstructuredTenant(u)
-	s.mu.Lock()
-	s.records[u.GetNamespace()] = rec
-	s.mu.Unlock()
 }
 
 func (s *Store) remove(obj any) {
 	if d, isTomb := obj.(cache.DeletedFinalStateUnknown); isTomb {
 		obj = d.Obj
 	}
-	u, ok := obj.(*unstructured.Unstructured)
-	if !ok || u.GetNamespace() == "" {
+	var ns string
+	switch t := obj.(type) {
+	case *compactTenant:
+		ns = t.Namespace
+	case *unstructured.Unstructured:
+		ns = t.GetNamespace()
+	}
+	if ns == "" {
 		return
 	}
 	s.mu.Lock()
-	delete(s.records, u.GetNamespace())
+	delete(s.records, ns)
 	s.mu.Unlock()
 }
 
@@ -167,6 +180,11 @@ func parseUnstructuredTenant(u *unstructured.Unstructured) gateway.TenantRecord 
 		HasGrafanaDigest:        hasGrafDigest,
 		Limits:                  parseEffectiveLimits(u.Object),
 	}
+}
+
+type compactView struct {
+	metav1.ObjectMeta
+	rec gateway.ViewRecord
 }
 
 // ViewStore caches non-sensitive MetricsView records from the platform config namespace.
@@ -194,7 +212,7 @@ func NewViewStore(dyn dynamic.Interface, viewNamespace string, resync time.Durat
 		nil,
 	)
 	inf := factory.ForResource(gvr).Informer()
-	_ = inf.SetTransform(stripTenantTransform)
+	_ = inf.SetTransform(compactViewTransform)
 	s := &ViewStore{
 		informer: inf,
 		records:  map[string]gateway.ViewRecord{},
@@ -205,6 +223,21 @@ func NewViewStore(dyn dynamic.Interface, viewNamespace string, resync time.Durat
 		DeleteFunc: s.remove,
 	})
 	return s
+}
+
+func compactViewTransform(obj any) (any, error) {
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return obj, nil
+	}
+	return &compactView{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:       u.GetNamespace(),
+			Name:            u.GetName(),
+			ResourceVersion: u.GetResourceVersion(),
+		},
+		rec: parseUnstructuredView(u),
+	}, nil
 }
 
 // Start runs the MetricsView informer until ctx is cancelled.
@@ -234,26 +267,41 @@ func (s *ViewStore) LookupView(name string) (gateway.ViewRecord, bool) {
 }
 
 func (s *ViewStore) upsert(obj any) {
-	u, ok := obj.(*unstructured.Unstructured)
-	if !ok || u.GetName() == "" {
-		return
+	switch v := obj.(type) {
+	case *compactView:
+		if v.Name == "" {
+			return
+		}
+		s.mu.Lock()
+		s.records[v.Name] = v.rec
+		s.mu.Unlock()
+	case *unstructured.Unstructured:
+		if v.GetName() == "" {
+			return
+		}
+		rec := parseUnstructuredView(v)
+		s.mu.Lock()
+		s.records[v.GetName()] = rec
+		s.mu.Unlock()
 	}
-	rec := parseUnstructuredView(u)
-	s.mu.Lock()
-	s.records[u.GetName()] = rec
-	s.mu.Unlock()
 }
 
 func (s *ViewStore) remove(obj any) {
 	if d, isTomb := obj.(cache.DeletedFinalStateUnknown); isTomb {
 		obj = d.Obj
 	}
-	u, ok := obj.(*unstructured.Unstructured)
-	if !ok || u.GetName() == "" {
+	var name string
+	switch v := obj.(type) {
+	case *compactView:
+		name = v.Name
+	case *unstructured.Unstructured:
+		name = v.GetName()
+	}
+	if name == "" {
 		return
 	}
 	s.mu.Lock()
-	delete(s.records, u.GetName())
+	delete(s.records, name)
 	s.mu.Unlock()
 }
 
@@ -286,6 +334,7 @@ func parseHashEntries(rawItems []any) []gateway.HashEntry {
 		if h == "" {
 			continue
 		}
+		keyID, _ := m["keyID"].(string)
 		var exp time.Time
 		if expStr, ok := m["expiresAt"].(string); ok && expStr != "" {
 			if parsed, err := time.Parse(time.RFC3339, expStr); err == nil {
@@ -294,6 +343,7 @@ func parseHashEntries(rawItems []any) []gateway.HashEntry {
 		}
 		digest, hasDigest := gateway.ParseHashDigest(h)
 		entries = append(entries, gateway.HashEntry{
+			KeyID:     keyID,
 			Hash:      h,
 			ExpiresAt: exp,
 			Digest:    digest,

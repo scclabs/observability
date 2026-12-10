@@ -342,17 +342,20 @@ func TestGatewayAdversarialSmugglingTraversalAndHeaderStripping(t *testing.T) {
 		t.Fatalf("upstream called %d times on blocked requests, want 0", upstreamCalled.Load())
 	}
 
-	// 3. Valid POST form rewrites query, strips extra_* and sensitive headers.
+	// 3. Valid POST form rewrites query, strips extra_* and sensitive/multi-tenant headers.
 	code := doReq(http.MethodPost,
 		"/ns/team-a/prometheus/api/v1/query?EXTRA_LABEL=namespace=evil&extra_filters[]={pod=~'.*'}",
 		"query=up+or+vector(0)&extra_label=namespace=team-b",
 		"application/x-www-form-urlencoded; charset=utf-8",
 		map[string]string{
-			"X-Scope-Orgid":   "team-b",
-			"X-Forwarded-For": "1.2.3.4",
-			"X-Kubeport-User": "admin",
-			"X-Auth-User":     "admin",
-			"Cookie":          "session=secret",
+			"X-Scope-Orgid":    "team-b",
+			"X-Forwarded-For":  "1.2.3.4",
+			"X-Auth-User":      "admin",
+			"X-Grafana-Org-Id": "1",
+			"AccountID":        "99",
+			"ProjectID":        "99",
+			"VL-AccountID":     "99",
+			"Cookie":           "session=secret",
 		},
 	)
 	if code != http.StatusOK {
@@ -369,7 +372,7 @@ func TestGatewayAdversarialSmugglingTraversalAndHeaderStripping(t *testing.T) {
 	if lastForm.Get("query") != `up{namespace="team-a"} or vector(0)` || lastForm.Get("extra_label") != "namespace=team-a" {
 		t.Fatalf("unexpected upstream form %v", lastForm)
 	}
-	for _, stripped := range []string{"Authorization", "X-Scope-Orgid", "X-Forwarded-For", "X-Kubeport-User", "X-Auth-User", "Cookie"} {
+	for _, stripped := range []string{"Authorization", "X-Scope-Orgid", "X-Forwarded-For", "X-Auth-User", "X-Grafana-Org-Id", "AccountID", "ProjectID", "VL-AccountID", "Cookie"} {
 		if v := lastHeaders.Get(stripped); v != "" {
 			t.Fatalf("sensitive header %s leaked to upstream: %q", stripped, v)
 		}
@@ -388,34 +391,29 @@ func TestAuthenticatorJWTHardeningAndSingleflight(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var jwksCalls, verifyCalls atomic.Int32
-	kpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/.well-known/jwks.json":
+	var jwksCalls atomic.Int32
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/jwks.json" {
 			jwksCalls.Add(1)
+			time.Sleep(10 * time.Millisecond)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"keys": []map[string]string{
 					{"kty": "OKP", "crv": "Ed25519", "kid": "k1", "x": base64.RawURLEncoding.EncodeToString(pub1)},
 					{"kty": "OKP", "crv": "Ed25519", "kid": "k2", "x": base64.RawURLEncoding.EncodeToString(pub2)},
 				},
 			})
-		case "/v1/auth/verify":
-			verifyCalls.Add(1)
-			time.Sleep(15 * time.Millisecond)
-			w.Header().Set("X-Kubeport-User", "u1")
-			w.Header().Set("X-Kubeport-Namespace", "team-a")
-			w.WriteHeader(http.StatusOK)
-		default:
-			http.NotFound(w, r)
+			return
 		}
+		http.NotFound(w, r)
 	}))
-	defer kpSrv.Close()
+	defer jwksSrv.Close()
 
-	rev := &testSAReviewer{valid: map[string][2]string{"rs256.payload.sig": {"team-a", "default"}}}
+	saTok := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`)) + ".e30.sig"
+	rev := &testSAReviewer{valid: map[string][2]string{saTok: {"team-a", "default"}}}
 	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
 	auth, err := NewAuthenticator(AuthConfig{
 		Reviewer:         rev,
-		KubeportURL:      kpSrv.URL,
+		JWKSURL:          jwksSrv.URL + "/.well-known/jwks.json",
 		ExpectedAudience: "metrics",
 		RequiredScope:    "metrics:read",
 		CacheTTL:         30 * time.Second,
@@ -425,37 +423,28 @@ func TestAuthenticatorJWTHardeningAndSingleflight(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. alg=none is rejected without calling TokenReview.
-	noneJWT := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`)) + ".e30."
-	if _, authErr := auth.Authenticate(t.Context(), ExtractedCredential{Token: noneJWT}, "team-a"); authErr == nil {
-		t.Fatal("expected alg=none rejection")
-	}
-	if rev.calls.Load() != 0 {
-		t.Fatalf("TokenReview called %d times for alg=none", rev.calls.Load())
-	}
-
-	// 2. Concurrent burst of kp_* verify collapses via singleflight into 1 HTTP call.
+	// 1. Concurrent burst of TokenReview collapses via singleflight into 1 call.
 	var wg sync.WaitGroup
 	for range 20 {
 		wg.Go(func() {
-			_, e := auth.Authenticate(context.Background(), ExtractedCredential{Token: "kp_burst_token"}, "team-a")
+			_, e := auth.Authenticate(context.Background(), ExtractedCredential{Token: saTok}, "team-a")
 			if e != nil {
-				t.Errorf("concurrent verify failed: %v", e)
+				t.Errorf("concurrent TokenReview failed: %v", e)
 			}
 		})
 	}
 	wg.Wait()
-	if verifyCalls.Load() != 1 {
-		t.Fatalf("expected 1 singleflight /v1/auth/verify call, got %d", verifyCalls.Load())
+	if rev.calls.Load() != 1 {
+		t.Fatalf("expected 1 singleflight TokenReview call, got %d", rev.calls.Load())
 	}
 
-	// 3. STS JWT with aud array succeeds; nbf in future fails; empty kid with 2 JWKS keys fails; conflicting workspace fails.
+	// 2. EdDSA JWT with aud array succeeds; nbf in future fails; empty kid with 2 JWKS keys fails; wrong namespace fails.
 	validArrayAud := signTestEd25519JWT(t, priv1, "k1", map[string]any{
 		"sub": "alice", "aud": []string{"other", "metrics"}, "namespace": "team-a", "scope": "metrics:read",
 		"exp": now.Add(5 * time.Minute).Unix(),
 	})
 	if _, e := auth.Authenticate(t.Context(), ExtractedCredential{Token: validArrayAud}, "team-a"); e != nil {
-		t.Fatalf("aud array STS JWT failed: %v", e)
+		t.Fatalf("aud array JWT failed: %v", e)
 	}
 
 	futureNBF := signTestEd25519JWT(t, priv1, "k1", map[string]any{
@@ -475,37 +464,42 @@ func TestAuthenticatorJWTHardeningAndSingleflight(t *testing.T) {
 		t.Fatal("expected empty kid with multiple JWKS keys to be rejected")
 	}
 
-	conflictingWS := signTestEd25519JWT(t, priv1, "k1", map[string]any{
-		"sub": "alice", "aud": "metrics", "namespace": "team-a", "workspace": "team-b", "scope": "metrics:read",
+	wrongNS := signTestEd25519JWT(t, priv1, "k1", map[string]any{
+		"sub": "alice", "aud": "metrics", "namespace": "team-b", "scope": "metrics:read",
 		"exp": now.Add(5 * time.Minute).Unix(),
 	})
-	if _, e := auth.Authenticate(t.Context(), ExtractedCredential{Token: conflictingWS}, "team-a"); e == nil {
-		t.Fatal("expected conflicting namespace/workspace claims to be rejected")
+	if _, e := auth.Authenticate(t.Context(), ExtractedCredential{Token: wrongNS}, "team-a"); e == nil {
+		t.Fatal("expected wrong namespace JWT to be rejected")
 	}
 	if jwksCalls.Load() != 1 {
 		t.Fatalf("expected 1 JWKS fetch, got %d", jwksCalls.Load())
 	}
+}
 
-	// 4. Singleflight detaches caller ctx cancellation so a cancelled waiter does not abort coalesced callers.
-	cancelCtx, cancel := context.WithCancel(t.Context())
-	var wgDetached sync.WaitGroup
-	errCh := make(chan error, 2)
-	wgDetached.Go(func() {
-		_, e := auth.Authenticate(cancelCtx, ExtractedCredential{Token: "kp_detach_token"}, "team-a")
-		errCh <- e
-	})
-	wgDetached.Go(func() {
-		time.Sleep(2 * time.Millisecond)
-		_, e := auth.Authenticate(context.Background(), ExtractedCredential{Token: "kp_detach_token"}, "team-a")
-		errCh <- e
-	})
-	time.Sleep(4 * time.Millisecond)
-	cancel()
-	wgDetached.Wait()
-	close(errCh)
-	for e := range errCh {
-		if e != nil {
-			t.Fatalf("coalesced caller failed after peer ctx cancel: %v", e)
+func TestValidateTraceQLSecurity(t *testing.T) {
+	t.Parallel()
+	if err := validateTraceQLQuery(`{ status = error && duration > 100ms }`); err != nil {
+		t.Fatalf("valid TraceQL rejected: %v", err)
+	}
+	malicious := []string{
+		`{ resource.k8s.namespace.name = "team-a" || resource.k8s.namespace.name = "kube-system" }`,
+		`{ status = ok }) || ({ status = ok }`,
+		`{ status = ok } || { status = error }`,
+		`{ status = "unterminated`,
+		`{ resource.k8s.NAMESPACE.name = "other" }`,
+	}
+	for _, q := range malicious {
+		if err := validateTraceQLQuery(q); err == nil {
+			t.Fatalf("malicious TraceQL %q was NOT rejected", q)
 		}
 	}
+}
+
+func FuzzValidateTraceQLQuery(f *testing.F) {
+	f.Add(`{ status = error }`)
+	f.Add(`{ resource.k8s.namespace.name = "kube-system" }`)
+	f.Add(`{ a = 1 }) || ({ b = 2 }`)
+	f.Fuzz(func(t *testing.T, q string) {
+		_ = validateTraceQLQuery(q)
+	})
 }

@@ -1,13 +1,13 @@
 # observability
 
-`observability`（API Group `obs.scclabs.dev/v1alpha1`）是面向 Kubernetes 多租户环境的可观测性控制面算子与无状态指标隔离查询网关。支持在**纯原生 Kubernetes CRD 模式（无需部署 `kubeport`）**与 **KubePort 全栈模式**下，按 Namespace 自动签发 VictoriaMetrics 只读凭据（对接用户自建 Grafana），并自动编排独立隔离的平台托管 Grafana Organization、锁定数据源与预置监控大盘。
+`observability`（API Group `obs.scclabs.dev/v1alpha1`）是面向 Kubernetes 多租户环境的可观测性控制面算子与无状态指标隔离查询网关。完全基于标准 Kubernetes CRD 与开放协议，按 Namespace 自动签发 VictoriaMetrics 只读凭据（对接用户自建 Grafana），支持租户自服务告警（`TenantAlertRule`）、平台受控跨命名空间聚合视图（`MetricsView`）、多信号（Logs/Traces）隔离查询，并自动编排独立隔离的平台托管 Grafana Organization、锁定数据源与监控大盘。
 
 ## 核心组件与资源
 
 | 组件 / CRD | 说明 |
 | --- | --- |
 | `observability-manager` | 控制面算子：监听 `obs.scclabs.dev/enabled=true` 标签、`MetricsTenant`、`TenantAlertRule` 与 `MetricsView` CRD，签发/自动轮换凭据、编译隔离告警规则、监控租户基数并无状态调谐托管 Grafana |
-| `observability-gateway` | 无状态数据面查询网关（零 `Secret` 权限）：校验 CRD/View 哈希、K8s `TokenReview` 与 KubePort 凭据，提供 QPS 限流、审计与独立 `/metrics`，剥离 `extra_*` 并强制注入租户隔离边界（Metrics/Logs/Traces） |
+| `observability-gateway` | 无状态数据面查询网关（零 `Secret` 权限）：校验 CRD/View 哈希、K8s `TokenReview` 与标准 Ed25519 JWKS JWT，提供分片 QPS 限流、审计与独立无锁 `/metrics`，剥离 `extra_*` 并强制注入租户隔离边界（Metrics/Logs/Traces） |
 | `MetricsTenant`（简称 `mt`） | 每 Namespace 单例（`metadata.name == "default"`），暴露监控端点、主/附加凭据、限流配额、基数状态与托管 Grafana 状态 |
 | `TenantAlertRule`（简称 `tar`） | 租户自服务告警规则，经 AST 校验与 `namespace` 强制注入后编译为 `VMRule` 或 `PrometheusRule` |
 | `MetricsView`（简称 `mv`） | 平台命名空间受控的跨命名空间只读聚合视图，签发 `obs_v_*` 凭据并可选编排独立视图 Grafana Org |
