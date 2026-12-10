@@ -1,0 +1,43 @@
+{{- if and .Values.networkPolicy.enabled .Values.gateway.enabled .Values.gateway.upstreamURL }}
+{{- $gwName := include "observability.gatewayName" . -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $gwName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8081
+      {{- if .Values.networkPolicy.allowedIngressNamespaces }}
+      from:
+        {{- range .Values.networkPolicy.allowedIngressNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- if .Values.gateway.metricsListenAddr }}
+    - ports:
+        - protocol: TCP
+          port: 9090
+      {{- if .Values.networkPolicy.monitoringNamespaces }}
+      from:
+        {{- range .Values.networkPolicy.monitoringNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
+{{- end }}

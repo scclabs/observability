@@ -40,7 +40,7 @@ const (
 	IndexMetricsTenantPhase = ".status.phase"
 )
 
-var secretRedactionPattern = regexp.MustCompile(`(?i)(obs_u_[a-zA-Z0-9_]+|obs_g_[a-zA-Z0-9_]+|kp_[a-zA-Z0-9_]+|Bearer\s+[^\s,;]+|Basic\s+[^\s,;]+)`)
+var secretRedactionPattern = regexp.MustCompile(`(?i)(obs_u_[a-zA-Z0-9_]+|obs_g_[a-zA-Z0-9_]+|obs_v_[a-zA-Z0-9_]+|kp_[a-zA-Z0-9_]+|Bearer\s+[^\s,;]+|Basic\s+[^\s,;]+)`)
 
 // ManagerCacheOptions builds memory-bounded controller-runtime cache options that
 // strip ManagedFields/last-applied-configuration and restrict Secret/ConfigMap watches.

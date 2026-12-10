@@ -26,9 +26,31 @@ rules:
   - update
   - watch
 - apiGroups:
+  - ""
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - monitoring.coreos.com
+  resources:
+  - prometheusrules
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - obs.scclabs.dev
   resources:
   - metricstenants
+  - metricsviews
+  - tenantalertrules
   verbs:
   - create
   - delete
@@ -41,13 +63,28 @@ rules:
   - obs.scclabs.dev
   resources:
   - metricstenants/finalizers
+  - metricsviews/finalizers
   verbs:
   - update
 - apiGroups:
   - obs.scclabs.dev
   resources:
   - metricstenants/status
+  - metricsviews/status
+  - tenantalertrules/status
   verbs:
   - get
   - patch
   - update
+- apiGroups:
+  - operator.victoriametrics.com
+  resources:
+  - vmrules
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch

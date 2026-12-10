@@ -37,14 +37,22 @@ import (
 )
 
 const (
-	DatasourceUID      = "prometheus"
-	DatasourceName     = "VictoriaMetrics"
-	SystemFolderUID    = "scclabs-system"
-	SystemFolderTitle  = "Platform Overview"
-	markerFolderPrefix = "obs-ns-"
-	shaTagPrefix       = "obs-sha:"
-	fieldUID           = "uid"
-	fieldName          = "name"
+	DatasourceUID           = "prometheus"
+	DatasourceName          = "VictoriaMetrics"
+	LogsDatasourceUID       = "logs"
+	LogsDatasourceName      = "VictoriaLogs"
+	TracesDatasourceUID     = "traces"
+	TracesDatasourceName    = "Traces"
+	SystemFolderUID         = "scclabs-system"
+	SystemFolderTitle       = "Platform Overview"
+	TenantGitOpsFolderUID   = "scclabs-tenant-gitops"
+	TenantGitOpsFolderTitle = "Tenant GitOps"
+	markerFolderPrefix      = "obs-ns-"
+	shaTagPrefix            = "obs-sha:"
+	fieldUID                = "uid"
+	fieldName               = "name"
+	accessProxy             = "proxy"
+	headerAuthorization     = "Authorization"
 )
 
 var (
@@ -250,7 +258,7 @@ func (c *Client) EnsurePrometheusDataSource(ctx context.Context, orgID int64, me
 		fieldUID:    DatasourceUID,
 		fieldName:   DatasourceName,
 		"type":      "prometheus",
-		"access":    "proxy",
+		"access":    accessProxy,
 		"url":       metricsURL,
 		"isDefault": true,
 		"editable":  false,
@@ -258,7 +266,7 @@ func (c *Client) EnsurePrometheusDataSource(ctx context.Context, orgID int64, me
 			"httpMethod":      "POST",
 			"manageAlerts":    false,
 			"timeInterval":    "15s",
-			"httpHeaderName1": "Authorization",
+			"httpHeaderName1": headerAuthorization,
 			"obsTokenHash":    tokenFP,
 		},
 		"secureJsonData": map[string]any{
@@ -296,12 +304,12 @@ func (c *Client) EnsurePrometheusDataSource(ctx context.Context, orgID int64, me
 	manageAlerts, hasManageAlerts := existing.JSONData["manageAlerts"].(bool)
 	if (existing.Type == "" || existing.Type == "prometheus") &&
 		existing.URL == metricsURL &&
-		existing.Access == "proxy" &&
+		existing.Access == accessProxy &&
 		existing.IsDefault &&
 		existing.ReadOnly &&
 		existing.JSONData["httpMethod"] == "POST" &&
 		hasManageAlerts && !manageAlerts &&
-		existing.JSONData["httpHeaderName1"] == "Authorization" &&
+		existing.JSONData["httpHeaderName1"] == headerAuthorization &&
 		existing.JSONData["obsTokenHash"] == tokenFP {
 		return nil
 	}
@@ -319,6 +327,11 @@ func (c *Client) EnsurePrometheusDataSource(ctx context.Context, orgID int64, me
 // EnsureDashboards synchronizes built-in dashboards into the Platform Overview folder,
 // skipping dashboards whose SHA-256 content tag has not changed.
 func (c *Client) EnsureDashboards(ctx context.Context, orgID int64, dashboards []DashboardSpec) error {
+	return c.EnsureDashboardsInFolder(ctx, orgID, SystemFolderUID, SystemFolderTitle, dashboards)
+}
+
+// EnsureDashboardsInFolder synchronizes dashboards into a specific folder inside orgID.
+func (c *Client) EnsureDashboardsInFolder(ctx context.Context, orgID int64, folderUID, folderTitle string, dashboards []DashboardSpec) error {
 	if orgID <= 1 {
 		return ErrMainOrgForbidden
 	}
@@ -326,32 +339,32 @@ func (c *Client) EnsureDashboards(ctx context.Context, orgID int64, dashboards [
 		return nil
 	}
 
-	folderSt, err := c.doJSON(ctx, orgID, http.MethodGet, "/api/folders/"+SystemFolderUID, nil, nil)
+	folderSt, err := c.doJSON(ctx, orgID, http.MethodGet, "/api/folders/"+url.PathEscape(folderUID), nil, nil)
 	if err != nil {
 		return err
 	}
 	if folderSt == http.StatusNotFound {
 		crSt, crErr := c.doJSON(ctx, orgID, http.MethodPost, "/api/folders", map[string]any{
-			fieldUID: SystemFolderUID,
-			"title":  SystemFolderTitle,
+			fieldUID: folderUID,
+			"title":  folderTitle,
 		}, nil)
 		if crErr != nil {
 			return crErr
 		}
 		if crSt != http.StatusOK && crSt != http.StatusConflict {
-			return fmt.Errorf("grafana: create system folder in org %d returned HTTP %d", orgID, crSt)
+			return fmt.Errorf("grafana: create folder %q in org %d returned HTTP %d", folderUID, orgID, crSt)
 		}
 	}
 
 	for _, d := range dashboards {
-		if err := c.ensureOneDashboard(ctx, orgID, d); err != nil {
+		if err := c.ensureOneDashboard(ctx, orgID, folderUID, d); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *Client) ensureOneDashboard(ctx context.Context, orgID int64, d DashboardSpec) error {
+func (c *Client) ensureOneDashboard(ctx context.Context, orgID int64, folderUID string, d DashboardSpec) error {
 	var model map[string]any
 	if err := json.Unmarshal(d.RawJSON, &model); err != nil {
 		return fmt.Errorf("grafana: invalid dashboard JSON %q: %w", d.UID, err)
@@ -397,7 +410,7 @@ func (c *Client) ensureOneDashboard(ctx context.Context, orgID int64, d Dashboar
 
 	upSt, err := c.doJSON(ctx, orgID, http.MethodPost, "/api/dashboards/db", map[string]any{
 		"dashboard": model,
-		"folderUid": SystemFolderUID,
+		"folderUid": folderUID,
 		"overwrite": true,
 	}, nil)
 	if err != nil {
@@ -405,6 +418,161 @@ func (c *Client) ensureOneDashboard(ctx context.Context, orgID int64, d Dashboar
 	}
 	if upSt != http.StatusOK {
 		return fmt.Errorf("grafana: upsert dashboard %q in org %d returned HTTP %d", uid, orgID, upSt)
+	}
+	return nil
+}
+
+// ValidateTenantDashboardJSON verifies that a tenant-supplied GitOps dashboard JSON
+// only references approved locked datasource UIDs (e.g. "prometheus", "logs", "traces").
+func ValidateTenantDashboardJSON(raw []byte, allowedUIDs []string) error {
+	var model map[string]any
+	if err := json.Unmarshal(raw, &model); err != nil {
+		return fmt.Errorf("invalid dashboard JSON: %w", err)
+	}
+	allowed := make(map[string]struct{}, len(allowedUIDs)+2)
+	allowed[""] = struct{}{}
+	allowed["-- Grafana --"] = struct{}{}
+	for _, u := range allowedUIDs {
+		allowed[u] = struct{}{}
+	}
+	return walkDashboardDatasources(model, allowed)
+}
+
+func walkDashboardDatasources(node any, allowed map[string]struct{}) error {
+	switch v := node.(type) {
+	case map[string]any:
+		if ds, exists := v["datasource"]; exists {
+			if err := checkDatasourceRef(ds, allowed); err != nil {
+				return err
+			}
+		}
+		for _, child := range v {
+			if err := walkDashboardDatasources(child, allowed); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if err := walkDashboardDatasources(item, allowed); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkDatasourceRef(ds any, allowed map[string]struct{}) error {
+	switch ref := ds.(type) {
+	case nil:
+		return nil
+	case string:
+		// Template variables (e.g. "$datasource") or allowed UID/names are permitted.
+		if strings.HasPrefix(ref, "$") {
+			return nil
+		}
+		if _, ok := allowed[ref]; !ok {
+			return fmt.Errorf("dashboard references disallowed datasource %q", ref)
+		}
+	case map[string]any:
+		if _, hasURL := ref["url"]; hasURL {
+			return errors.New("dashboard datasource object must not specify inline url")
+		}
+		if uid, ok := ref[fieldUID].(string); ok && !strings.HasPrefix(uid, "$") {
+			if _, ok := allowed[uid]; !ok {
+				return fmt.Errorf("dashboard references disallowed datasource uid %q", uid)
+			}
+		}
+	}
+	return nil
+}
+
+// EnsureOrgPreferences idempotently sets optional homeDashboardUID and timezone for orgID.
+func (c *Client) EnsureOrgPreferences(ctx context.Context, orgID int64, homeDashboardUID, timezone string) error {
+	if orgID <= 1 {
+		return ErrMainOrgForbidden
+	}
+	homeDashboardUID = strings.TrimSpace(homeDashboardUID)
+	timezone = strings.TrimSpace(timezone)
+	if homeDashboardUID == "" && timezone == "" {
+		return nil
+	}
+	payload := map[string]any{}
+	if homeDashboardUID != "" {
+		payload["homeDashboardUID"] = homeDashboardUID
+	}
+	if timezone != "" {
+		payload["timezone"] = timezone
+	}
+	st, err := c.doJSON(ctx, orgID, http.MethodPut, "/api/org/preferences", payload, nil)
+	if err != nil {
+		return err
+	}
+	if st != http.StatusOK {
+		return fmt.Errorf("grafana: update org preferences in org %d returned HTTP %d", orgID, st)
+	}
+	return nil
+}
+
+// EnsureExtraDataSource idempotently creates or updates an additional locked read-only
+// datasource (e.g. Logs or Traces) pointing back to observability-gateway.
+func (c *Client) EnsureExtraDataSource(ctx context.Context, orgID int64, uid, name, dsType, dsURL, bearerToken string) error {
+	if orgID <= 1 {
+		return ErrMainOrgForbidden
+	}
+	sum := sha256.Sum256([]byte(bearerToken))
+	tokenFP := hex.EncodeToString(sum[:8])
+
+	payload := map[string]any{
+		fieldUID:    uid,
+		fieldName:   name,
+		"type":      dsType,
+		"access":    accessProxy,
+		"url":       dsURL,
+		"isDefault": false,
+		"editable":  false,
+		"jsonData": map[string]any{
+			"httpHeaderName1": headerAuthorization,
+			"obsTokenHash":    tokenFP,
+		},
+		"secureJsonData": map[string]any{
+			"httpHeaderValue1": "Bearer " + bearerToken,
+		},
+	}
+
+	var existing struct {
+		Type     string         `json:"type"`
+		URL      string         `json:"url"`
+		Access   string         `json:"access"`
+		ReadOnly bool           `json:"readOnly"`
+		JSONData map[string]any `json:"jsonData"`
+	}
+	st, err := c.doJSON(ctx, orgID, http.MethodGet, "/api/datasources/uid/"+url.PathEscape(uid), nil, &existing)
+	if err != nil {
+		return err
+	}
+	if st == http.StatusNotFound {
+		postSt, postErr := c.doJSON(ctx, orgID, http.MethodPost, "/api/datasources", payload, nil)
+		if postErr != nil {
+			return postErr
+		}
+		if postSt != http.StatusOK {
+			return fmt.Errorf("grafana: create extra datasource %q in org %d returned HTTP %d", uid, orgID, postSt)
+		}
+		return nil
+	}
+	if st != http.StatusOK {
+		return fmt.Errorf("grafana: get extra datasource %q in org %d returned HTTP %d", uid, orgID, st)
+	}
+	if existing.Type == dsType && existing.URL == dsURL && existing.Access == accessProxy && existing.ReadOnly &&
+		existing.JSONData["httpHeaderName1"] == headerAuthorization && existing.JSONData["obsTokenHash"] == tokenFP {
+		return nil
+	}
+	putSt, err := c.doJSON(ctx, orgID, http.MethodPut, "/api/datasources/uid/"+url.PathEscape(uid), payload, nil)
+	if err != nil {
+		return err
+	}
+	if putSt != http.StatusOK {
+		return fmt.Errorf("grafana: update extra datasource %q in org %d returned HTTP %d", uid, orgID, putSt)
 	}
 	return nil
 }

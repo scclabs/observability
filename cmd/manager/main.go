@@ -128,15 +128,53 @@ func main() {
 		},
 	}
 
+	recorder := mgr.GetEventRecorder("observability-manager")
+
 	if err := (&controller.MetricsTenantReconciler{
 		Client:          mgr.GetClient(),
 		APIReader:       mgr.GetAPIReader(),
 		Scheme:          mgr.GetScheme(),
+		Recorder:        recorder,
 		ConfigNamespace: configNamespace,
 		ConfigName:      configName,
 		HTTPClient:      grafanaHTTPClient,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "MetricsTenant")
+		os.Exit(1)
+	}
+
+	if err := (&controller.TenantAlertRuleReconciler{
+		Client:          mgr.GetClient(),
+		Scheme:          mgr.GetScheme(),
+		Recorder:        recorder,
+		ConfigNamespace: configNamespace,
+		ConfigName:      configName,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "TenantAlertRule")
+		os.Exit(1)
+	}
+
+	if err := (&controller.MetricsViewReconciler{
+		Client:          mgr.GetClient(),
+		APIReader:       mgr.GetAPIReader(),
+		Scheme:          mgr.GetScheme(),
+		Recorder:        recorder,
+		ConfigNamespace: configNamespace,
+		ConfigName:      configName,
+		HTTPClient:      grafanaHTTPClient,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "MetricsView")
+		os.Exit(1)
+	}
+
+	if err := mgr.Add(&controller.CardinalityMonitor{
+		Client:          mgr.GetClient(),
+		Recorder:        recorder,
+		ConfigNamespace: configNamespace,
+		ConfigName:      configName,
+		HTTPClient:      grafanaHTTPClient,
+	}); err != nil {
+		setupLog.Error(err, "unable to add cardinality monitor")
 		os.Exit(1)
 	}
 

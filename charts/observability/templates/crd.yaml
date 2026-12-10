@@ -64,6 +64,48 @@ spec:
           spec:
             description: MetricsTenantSpec defines the desired state of MetricsTenant.
             properties:
+              credentialRotation:
+                description: credentialRotation configures automatic periodic rotation
+                  of observability-credentials.
+                properties:
+                  autoRotateInterval:
+                    description: |-
+                      autoRotateInterval triggers automatic rotation after this duration (e.g. "2160h" for 90 days).
+                      Empty disables automatic rotation.
+                    type: string
+                type: object
+              extraCredentials:
+                description: extraCredentials provisions up to 5 additional independently
+                  revocable read-only Secrets.
+                items:
+                  description: ExtraCredentialSpec defines an additional independently
+                    revocable read-only credential Secret.
+                  properties:
+                    expiresAt:
+                      description: expiresAt optionally sets an expiration time after
+                        which this credential is rejected.
+                      format: date-time
+                      type: string
+                    name:
+                      description: name uniquely identifies this extra credential
+                        (generates Secret observability-credentials-<name>).
+                      maxLength: 32
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    rotateID:
+                      description: rotateID triggers rotation of this specific extra
+                        credential when changed.
+                      maxLength: 128
+                      type: string
+                  required:
+                  - name
+                  type: object
+                maxItems: 5
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               grafana:
                 description: grafana configures managed Grafana Organization provisioning
                   for this namespace.
@@ -90,11 +132,60 @@ spec:
                     description: enabled overrides the platform default for provisioning
                       a managed Grafana Org.
                     type: boolean
+                  homeDashboardUID:
+                    description: homeDashboardUID optionally sets the default home
+                      dashboard UID for this Org.
+                    maxLength: 64
+                    type: string
                   localUser:
                     description: |-
                       localUser controls whether a per-namespace local Grafana account Secret is created.
                       Defaults to platform config grafana.localUser.enabled.
                     type: boolean
+                  timezone:
+                    description: timezone optionally sets the default timezone for
+                      this Org (e.g. "utc", "browser", "Asia/Shanghai").
+                    maxLength: 64
+                    type: string
+                type: object
+              limits:
+                description: limits optionally overrides per-tenant gateway query
+                  and cardinality quotas (clamped by platform maxAllowedLimits).
+                properties:
+                  burst:
+                    description: burst sets the token bucket burst capacity (0 inherits
+                      gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxActiveSeries:
+                    description: maxActiveSeries sets the cardinality warning threshold
+                      for this tenant (0 inherits platform default).
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  maxConcurrent:
+                    description: maxConcurrent caps concurrent in-flight queries (0
+                      inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxPoints:
+                    description: maxPoints bounds (end - start)/step points on query_range
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxRange:
+                    description: maxRange bounds (end - start) query span (e.g. "336h";
+                      empty inherits gateway default).
+                    type: string
+                  qps:
+                    description: qps caps sustained queries per second per tenant
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
                 type: object
               rotateID:
                 description: |-
@@ -110,6 +201,452 @@ spec:
             type: object
           status:
             description: MetricsTenantStatus defines the observed state of MetricsTenant.
+            properties:
+              activeRotateID:
+                description: activeRotateID records the last processed spec.rotateID.
+                type: string
+              activeSeries:
+                description: activeSeries reports the latest observed active time
+                  series count for this namespace.
+                format: int64
+                type: integer
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              credentialsSecret:
+                description: credentialsSecret is the Secret name in this namespace
+                  holding Basic/Bearer credentials.
+                type: string
+              effectiveLimits:
+                description: effectiveLimits reports the platform-clamped limits enforced
+                  by observability-gateway.
+                properties:
+                  burst:
+                    description: burst sets the token bucket burst capacity (0 inherits
+                      gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxActiveSeries:
+                    description: maxActiveSeries sets the cardinality warning threshold
+                      for this tenant (0 inherits platform default).
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  maxConcurrent:
+                    description: maxConcurrent caps concurrent in-flight queries (0
+                      inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxPoints:
+                    description: maxPoints bounds (end - start)/step points on query_range
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxRange:
+                    description: maxRange bounds (end - start) query span (e.g. "336h";
+                      empty inherits gateway default).
+                    type: string
+                  qps:
+                    description: qps caps sustained queries per second per tenant
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
+              extraCredentials:
+                description: extraCredentials reports the status of provisioned extra
+                  read-only credentials.
+                items:
+                  description: ExtraCredentialStatus reports the provisioned state
+                    of an extra credential.
+                  properties:
+                    activeRotateID:
+                      type: string
+                    expiresAt:
+                      format: date-time
+                      type: string
+                    lastRotatedAt:
+                      format: date-time
+                      type: string
+                    name:
+                      type: string
+                    secretName:
+                      type: string
+                  required:
+                  - name
+                  - secretName
+                  type: object
+                type: array
+              grafana:
+                description: grafana reports managed Grafana Organization state.
+                properties:
+                  datasourceUID:
+                    description: datasourceUID is fixed to "prometheus" within the
+                      dedicated Org.
+                    type: string
+                  loginSecret:
+                    description: loginSecret is the Secret name holding local Grafana
+                      login credentials when localUser is enabled.
+                    type: string
+                  message:
+                    description: message carries diagnostic details when phase is
+                      Failed.
+                    type: string
+                  orgID:
+                    description: orgID is the numeric Grafana Organization ID dedicated
+                      to this namespace.
+                    format: int64
+                    type: integer
+                  phase:
+                    description: phase is Disabled, Provisioning, Ready, or Failed.
+                    type: string
+                  url:
+                    description: url is the direct URL to this namespace's Grafana
+                      Organization (with ?orgId=).
+                    type: string
+                type: object
+              grafanaCredentialHash:
+                description: grafanaCredentialHash holds the SHA-256 digest of the
+                  internal Managed Grafana datasource token.
+                type: string
+              lastRotatedAt:
+                description: lastRotatedAt records when the primary credential was
+                  last created or rotated.
+                format: date-time
+                type: string
+              logsURL:
+                description: logsURL is the optional namespace-scoped VictoriaLogs
+                  query endpoint when multi-signal logs are enabled.
+                type: string
+              metricsURL:
+                description: metricsURL is the namespace-scoped Prometheus-compatible
+                  query endpoint.
+                type: string
+              nextRotationAt:
+                description: nextRotationAt records when the next automatic rotation
+                  is scheduled (when autoRotateInterval is set).
+                format: date-time
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                description: phase is Provisioning, Ready, Suspended, or Failed.
+                type: string
+              tracesURL:
+                description: tracesURL is the optional namespace-scoped traces query
+                  endpoint when multi-signal traces are enabled.
+                type: string
+              userCredentialHashes:
+                description: userCredentialHashes holds active and grace-period SHA-256
+                  digests verified by observability-gateway.
+                items:
+                  description: CredentialHashEntry stores a single SHA-256 credential
+                    digest verified by observability-gateway.
+                  properties:
+                    expiresAt:
+                      description: expiresAt bounds grace-period validity for rotated-out
+                        keys; nil means the active primary key.
+                      format: date-time
+                      type: string
+                    hash:
+                      description: hash is the hex-encoded SHA-256 digest prefixed
+                        with "sha256:".
+                      type: string
+                  required:
+                  - hash
+                  type: object
+                type: array
+            type: object
+        type: object
+        x-kubernetes-validations:
+        - message: MetricsTenant is a per-namespace singleton whose metadata.name
+            must be 'default'
+          rule: self.metadata.name == 'default'
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: metricsviews.obs.scclabs.dev
+spec:
+  group: obs.scclabs.dev
+  names:
+    categories:
+    - observability
+    kind: MetricsView
+    listKind: MetricsViewList
+    plural: metricsviews
+    shortNames:
+    - mv
+    singular: metricsview
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.metricsURL
+      name: MetricsURL
+      type: string
+    - jsonPath: .status.credentialsSecret
+      name: Secret
+      type: string
+    - jsonPath: .status.grafana.orgID
+      name: GrafanaOrg
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          MetricsView provisions a platform-controlled multi-namespace read-only metrics endpoint
+          and optional isolated Managed Grafana Organization.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              MetricsViewSpec defines a platform-managed read-only aggregated metrics view across
+              an explicit allowlist and/or label-selected set of Namespaces.
+              MetricsView objects are only reconciled in the platform config namespace (e.g. observability-system).
+            properties:
+              excludeNamespaces:
+                description: excludeNamespaces removes specific Namespaces from the
+                  resolved set.
+                items:
+                  type: string
+                maxItems: 128
+                type: array
+              grafana:
+                description: grafana configures optional Managed Grafana Organization
+                  provisioning for this view.
+                properties:
+                  defaultRole:
+                    default: Viewer
+                    description: |-
+                      defaultRole sets the role granted to provisioned local users and OIDC hints.
+                      Never allows Admin. Defaults to Viewer.
+                    enum:
+                    - Viewer
+                    - Editor
+                    type: string
+                  deletionPolicy:
+                    default: Retain
+                    description: |-
+                      deletionPolicy controls whether deleting MetricsTenant retains custom dashboards
+                      while revoking its datasource (Retain, default) or deletes the Grafana Org (Delete).
+                    enum:
+                    - Retain
+                    - Delete
+                    type: string
+                  enabled:
+                    description: enabled overrides the platform default for provisioning
+                      a managed Grafana Org.
+                    type: boolean
+                  homeDashboardUID:
+                    description: homeDashboardUID optionally sets the default home
+                      dashboard UID for this Org.
+                    maxLength: 64
+                    type: string
+                  localUser:
+                    description: |-
+                      localUser controls whether a per-namespace local Grafana account Secret is created.
+                      Defaults to platform config grafana.localUser.enabled.
+                    type: boolean
+                  timezone:
+                    description: timezone optionally sets the default timezone for
+                      this Org (e.g. "utc", "browser", "Asia/Shanghai").
+                    maxLength: 64
+                    type: string
+                type: object
+              limits:
+                description: limits optionally overrides gateway query quotas for
+                  this view (clamped by platform maxAllowedLimits).
+                properties:
+                  burst:
+                    description: burst sets the token bucket burst capacity (0 inherits
+                      gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxActiveSeries:
+                    description: maxActiveSeries sets the cardinality warning threshold
+                      for this tenant (0 inherits platform default).
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  maxConcurrent:
+                    description: maxConcurrent caps concurrent in-flight queries (0
+                      inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxPoints:
+                    description: maxPoints bounds (end - start)/step points on query_range
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxRange:
+                    description: maxRange bounds (end - start) query span (e.g. "336h";
+                      empty inherits gateway default).
+                    type: string
+                  qps:
+                    description: qps caps sustained queries per second per tenant
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
+              namespaceSelector:
+                description: namespaceSelector selects additional Namespaces by label
+                  (excluding system namespaces unless explicitly listed).
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              namespaces:
+                description: namespaces lists explicit Namespace names included in
+                  this view.
+                items:
+                  type: string
+                maxItems: 128
+                type: array
+              rotateID:
+                description: rotateID triggers an immediate rotation of this view's
+                  credential Secret when changed.
+                maxLength: 128
+                type: string
+              suspend:
+                description: suspend temporarily disables queries for this view at
+                  observability-gateway (HTTP 403).
+                type: boolean
+            type: object
+          status:
+            description: MetricsViewStatus reports the observed state of a MetricsView.
             properties:
               activeRotateID:
                 description: activeRotateID records the last processed spec.rotateID.
@@ -174,11 +711,51 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               credentialsSecret:
-                description: credentialsSecret is the Secret name in this namespace
-                  holding Basic/Bearer credentials.
+                description: credentialsSecret is the Secret name in the platform
+                  namespace holding obs_v_* credentials.
                 type: string
+              effectiveLimits:
+                description: effectiveLimits reports the platform-clamped limits enforced
+                  by observability-gateway.
+                properties:
+                  burst:
+                    description: burst sets the token bucket burst capacity (0 inherits
+                      gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxActiveSeries:
+                    description: maxActiveSeries sets the cardinality warning threshold
+                      for this tenant (0 inherits platform default).
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  maxConcurrent:
+                    description: maxConcurrent caps concurrent in-flight queries (0
+                      inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxPoints:
+                    description: maxPoints bounds (end - start)/step points on query_range
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxRange:
+                    description: maxRange bounds (end - start) query span (e.g. "336h";
+                      empty inherits gateway default).
+                    type: string
+                  qps:
+                    description: qps caps sustained queries per second per tenant
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
               grafana:
-                description: grafana reports managed Grafana Organization state.
+                description: grafana reports managed Grafana Organization state for
+                  this view.
                 properties:
                   datasourceUID:
                     description: datasourceUID is fixed to "prometheus" within the
@@ -210,8 +787,8 @@ spec:
                   internal Managed Grafana datasource token.
                 type: string
               metricsURL:
-                description: metricsURL is the namespace-scoped Prometheus-compatible
-                  query endpoint.
+                description: metricsURL is the view-scoped Prometheus-compatible query
+                  endpoint (/view/<name>/prometheus).
                 type: string
               observedGeneration:
                 format: int64
@@ -219,6 +796,12 @@ spec:
               phase:
                 description: phase is Provisioning, Ready, Suspended, or Failed.
                 type: string
+              resolvedNamespaces:
+                description: resolvedNamespaces is the sorted allowlist of Namespace
+                  names enforced by observability-gateway.
+                items:
+                  type: string
+                type: array
               userCredentialHashes:
                 description: userCredentialHashes holds active and grace-period SHA-256
                   digests verified by observability-gateway.
@@ -241,10 +824,233 @@ spec:
                 type: array
             type: object
         type: object
-        x-kubernetes-validations:
-        - message: MetricsTenant is a per-namespace singleton whose metadata.name
-            must be 'default'
-          rule: self.metadata.name == 'default'
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: tenantalertrules.obs.scclabs.dev
+spec:
+  group: obs.scclabs.dev
+  names:
+    categories:
+    - observability
+    kind: TenantAlertRule
+    listKind: TenantAlertRuleList
+    plural: tenantalertrules
+    shortNames:
+    - tar
+    singular: tenantalertrule
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.ruleCount
+      name: Rules
+      type: integer
+    - jsonPath: .status.compiledResource
+      name: Compiled
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          TenantAlertRule declares namespace-isolated Prometheus/VictoriaMetrics alerting rules.
+          Every expression is AST-rewritten to enforce namespace="<metadata.namespace>" before compilation.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: TenantAlertRuleSpec defines tenant-scoped alerting rules
+              validated and compiled by observability-manager.
+            properties:
+              groups:
+                description: groups defines alerting rule groups for this namespace.
+                items:
+                  description: AlertRuleGroup defines a named group of alerting rules.
+                  properties:
+                    interval:
+                      description: interval optionally overrides the evaluation interval
+                        for this group.
+                      type: string
+                    name:
+                      description: name is the group name (prefixed with tenant namespace
+                        when compiled).
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                    rules:
+                      description: rules are the alerting rules in this group.
+                      items:
+                        description: AlertRuleSpec defines a single Prometheus/VictoriaMetrics
+                          alerting rule inside a tenant group.
+                        properties:
+                          alert:
+                            description: alert is the alert name.
+                            maxLength: 128
+                            minLength: 1
+                            type: string
+                          annotations:
+                            additionalProperties:
+                              type: string
+                            description: annotations are informational annotations
+                              attached to the alert.
+                            type: object
+                          expr:
+                            description: expr is the PromQL/MetricsQL alerting expression.
+                              The controller enforces tenant namespace isolation on
+                              it.
+                            minLength: 1
+                            type: string
+                          for:
+                            description: for is the duration the condition must hold
+                              before firing (e.g. "5m").
+                            type: string
+                          keepFiringFor:
+                            description: keepFiringFor keeps an alert firing for this
+                              duration after the condition clears.
+                            type: string
+                          labels:
+                            additionalProperties:
+                              type: string
+                            description: labels are extra labels attached to the alert.
+                              The controller always overwrites namespace and obs_tenant.
+                            type: object
+                        required:
+                        - alert
+                        - expr
+                        type: object
+                      maxItems: 50
+                      minItems: 1
+                      type: array
+                  required:
+                  - name
+                  - rules
+                  type: object
+                maxItems: 20
+                minItems: 1
+                type: array
+              interval:
+                description: interval sets the default evaluation interval for groups
+                  in this resource (e.g. "30s").
+                type: string
+              notification:
+                description: notification optionally configures alert routing metadata.
+                properties:
+                  receiverRef:
+                    description: receiverRef attaches an obs_receiver label used by
+                      platform AlertmanagerConfig routing.
+                    maxLength: 64
+                    type: string
+                type: object
+            required:
+            - groups
+            type: object
+          status:
+            description: TenantAlertRuleStatus reports validation and compilation
+              state of a TenantAlertRule.
+            properties:
+              compiledResource:
+                description: compiledResource identifies the generated VMRule or PrometheusRule
+                  (e.g. "VMRule/team-a/obs-tar-app").
+                type: string
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                description: phase is Ready, Suspended, Disabled, or Failed.
+                type: string
+              ruleCount:
+                description: ruleCount is the total number of compiled alerting rules.
+                format: int32
+                type: integer
+            type: object
+        type: object
     served: true
     storage: true
     subresources:

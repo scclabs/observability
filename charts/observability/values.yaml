@@ -13,6 +13,13 @@ manager:
     pullPolicy: IfNotPresent
   replicas: 1
   leaderElection: false
+  metrics:
+    enabled: true
+    port: 8080
+    secure: false
+  pdb:
+    enabled: false
+    minAvailable: 1
   resources:
     requests:
       cpu: 20m
@@ -23,9 +30,10 @@ manager:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  topologySpreadConstraints: []
   podAnnotations: {}
 
-# Stateless VictoriaMetrics tenant query gateway (cmd/gateway).
+# Stateless VictoriaMetrics (and optional Logs/Traces) tenant query gateway (cmd/gateway).
 # Deployment/Service render when gateway.enabled=true and gateway.upstreamURL is non-empty.
 gateway:
   enabled: true
@@ -35,15 +43,36 @@ gateway:
     pullPolicy: IfNotPresent
   replicas: 2
   listenAddr: ":8081"
+  # Dedicated internal Prometheus /metrics port (never exposed on the public query Service). Set "" to disable.
+  metricsListenAddr: ":9090"
   # VictoriaMetrics query base URL (e.g. http://vmsingle-vmc-vmstack.mon.svc:8428 or http://vmselect.mon.svc:8481/select/0/prometheus)
   upstreamURL: ""
+  # Optional VictoriaLogs query base URL (e.g. http://vlc-vlselect.mon.svc:9471)
+  logsUpstreamURL: ""
+  # Optional Tempo / VictoriaTraces query base URL
+  tracesUpstreamURL: ""
   # Public base URL exposed to tenants (e.g. https://metrics.example.com), written into MetricsTenant.status.metricsURL
   externalURL: ""
   rotationGracePeriod: "5m"
   maxRange: "336h"
   maxPoints: 11000
   maxConcurrentPerNamespace: 8
+  defaultQPS: 0
+  defaultBurst: 0
   upstreamTimeout: "30s"
+  slowQueryThreshold: "2s"
+  auditLog: true
+  # Optional platform ceiling clamping per-tenant/view spec.limits
+  maxAllowedLimits: {}
+  # Optional file-mounted upstream auth/TLS (zero K8s Secret RBAC on gateway ServiceAccount)
+  upstreamAuth:
+    bearerTokenSecret: ""
+    bearerTokenKey: "token"
+    basicAuthSecret: ""
+    basicAuthKey: "credentials"
+    caSecret: ""
+    caKey: "ca.crt"
+    clientTLSSecret: ""
   auth:
     crdCredentials: true
     k8sTokenReview: false
@@ -57,6 +86,14 @@ gateway:
   service:
     type: ClusterIP
     port: 80
+  pdb:
+    enabled: false
+    minAvailable: 1
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
   httpRoute:
     enabled: false
     parentName: ""
@@ -80,6 +117,8 @@ gateway:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  topologySpreadConstraints: []
+  podAnnotations: {}
 
 # Managed multi-tenant Grafana provisioning (optional)
 grafana:
@@ -88,8 +127,43 @@ grafana:
   externalURL: ""
   adminSecretName: ""
   orgPrefix: "ns:"
+  viewOrgPrefix: "view:"
   defaultRole: "Viewer"
+  syncInterval: "30m"
   localUser:
     enabled: false
   dashboards:
     builtin: true
+    tenantConfigMaps:
+      enabled: false
+      maxPerNamespace: 20
+      maxBytes: 524288
+
+# Multi-tenant self-service alerting (TenantAlertRule -> VMRule / PrometheusRule)
+alerting:
+  backend: "none" # none | vmrule | prometheusrule
+  maxRulesPerNamespace: 50
+  minInterval: "15s"
+  ruleLabels: {}
+
+# Periodic VictoriaMetrics TSDB active series cardinality monitoring (optional)
+cardinalityMonitor:
+  enabled: false
+  upstreamURL: ""
+  interval: "5m"
+  defaultMaxActiveSeries: 100000
+
+# Prometheus / VictoriaMetrics scraping CRDs for gateway & manager self-observability
+monitoring:
+  interval: "30s"
+  labels: {}
+  serviceMonitor:
+    enabled: false
+  vmServiceScrape:
+    enabled: false
+
+# Optional NetworkPolicy isolating gateway query and metrics ports
+networkPolicy:
+  enabled: false
+  allowedIngressNamespaces: []
+  monitoringNamespaces: []

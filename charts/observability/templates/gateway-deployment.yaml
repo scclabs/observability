@@ -3,6 +3,7 @@
 {{- $tag := .Values.gateway.image.tag | default .Chart.AppVersion -}}
 {{- $kpURL := include "observability.kubeportURL" . -}}
 {{- $needK8sAPI := or .Values.gateway.auth.crdCredentials .Values.gateway.auth.k8sTokenReview -}}
+{{- $metricsAddr := .Values.gateway.metricsListenAddr | default ":9090" -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -19,6 +20,10 @@ spec:
       app.kubernetes.io/component: gateway
   template:
     metadata:
+      {{- with .Values.gateway.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       labels:
         {{- include "observability.labels" . | nindent 8 }}
         app.kubernetes.io/component: gateway
@@ -41,6 +46,10 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.gateway.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -51,7 +60,28 @@ spec:
           imagePullPolicy: {{ .Values.gateway.image.pullPolicy | default "IfNotPresent" }}
           args:
             - --listen-addr={{ .Values.gateway.listenAddr | default ":8081" }}
+            - --metrics-listen-addr={{ $metricsAddr }}
+            - --config-namespace={{ .Release.Namespace }}
             - --upstream-url={{ .Values.gateway.upstreamURL }}
+            {{- if .Values.gateway.logsUpstreamURL }}
+            - --logs-upstream-url={{ .Values.gateway.logsUpstreamURL }}
+            {{- end }}
+            {{- if .Values.gateway.tracesUpstreamURL }}
+            - --traces-upstream-url={{ .Values.gateway.tracesUpstreamURL }}
+            {{- end }}
+            {{- if .Values.gateway.upstreamAuth.bearerTokenSecret }}
+            - --upstream-bearer-token-file=/etc/obs-upstream/bearer/{{ .Values.gateway.upstreamAuth.bearerTokenKey | default "token" }}
+            {{- end }}
+            {{- if .Values.gateway.upstreamAuth.basicAuthSecret }}
+            - --upstream-basic-auth-file=/etc/obs-upstream/basic/{{ .Values.gateway.upstreamAuth.basicAuthKey | default "credentials" }}
+            {{- end }}
+            {{- if .Values.gateway.upstreamAuth.caSecret }}
+            - --upstream-ca-file=/etc/obs-upstream/ca/{{ .Values.gateway.upstreamAuth.caKey | default "ca.crt" }}
+            {{- end }}
+            {{- if .Values.gateway.upstreamAuth.clientTLSSecret }}
+            - --upstream-client-cert-file=/etc/obs-upstream/mtls/tls.crt
+            - --upstream-client-key-file=/etc/obs-upstream/mtls/tls.key
+            {{- end }}
             - --crd-credentials={{ .Values.gateway.auth.crdCredentials }}
             - --k8s-tokenreview={{ .Values.gateway.auth.k8sTokenReview }}
             {{- if $kpURL }}
@@ -63,10 +93,18 @@ spec:
             - --max-range={{ .Values.gateway.maxRange | default "336h" }}
             - --max-points={{ .Values.gateway.maxPoints | default 11000 }}
             - --max-concurrent-per-ns={{ .Values.gateway.maxConcurrentPerNamespace | default 8 }}
+            - --default-qps={{ .Values.gateway.defaultQPS | default 0 }}
+            - --default-burst={{ .Values.gateway.defaultBurst | default 0 }}
             - --upstream-timeout={{ .Values.gateway.upstreamTimeout | default "30s" }}
+            - --slow-query-threshold={{ .Values.gateway.slowQueryThreshold | default "2s" }}
+            - --audit-log={{ .Values.gateway.auditLog }}
           ports:
             - name: http
               containerPort: 8081
+            {{- if $metricsAddr }}
+            - name: metrics
+              containerPort: 9090
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -84,8 +122,54 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          {{- if or .Values.gateway.upstreamAuth.bearerTokenSecret .Values.gateway.upstreamAuth.basicAuthSecret .Values.gateway.upstreamAuth.caSecret .Values.gateway.upstreamAuth.clientTLSSecret }}
+          volumeMounts:
+            {{- if .Values.gateway.upstreamAuth.bearerTokenSecret }}
+            - name: upstream-bearer
+              mountPath: /etc/obs-upstream/bearer
+              readOnly: true
+            {{- end }}
+            {{- if .Values.gateway.upstreamAuth.basicAuthSecret }}
+            - name: upstream-basic
+              mountPath: /etc/obs-upstream/basic
+              readOnly: true
+            {{- end }}
+            {{- if .Values.gateway.upstreamAuth.caSecret }}
+            - name: upstream-ca
+              mountPath: /etc/obs-upstream/ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.gateway.upstreamAuth.clientTLSSecret }}
+            - name: upstream-mtls
+              mountPath: /etc/obs-upstream/mtls
+              readOnly: true
+            {{- end }}
+          {{- end }}
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
+      {{- if or .Values.gateway.upstreamAuth.bearerTokenSecret .Values.gateway.upstreamAuth.basicAuthSecret .Values.gateway.upstreamAuth.caSecret .Values.gateway.upstreamAuth.clientTLSSecret }}
+      volumes:
+        {{- if .Values.gateway.upstreamAuth.bearerTokenSecret }}
+        - name: upstream-bearer
+          secret:
+            secretName: {{ .Values.gateway.upstreamAuth.bearerTokenSecret }}
+        {{- end }}
+        {{- if .Values.gateway.upstreamAuth.basicAuthSecret }}
+        - name: upstream-basic
+          secret:
+            secretName: {{ .Values.gateway.upstreamAuth.basicAuthSecret }}
+        {{- end }}
+        {{- if .Values.gateway.upstreamAuth.caSecret }}
+        - name: upstream-ca
+          secret:
+            secretName: {{ .Values.gateway.upstreamAuth.caSecret }}
+        {{- end }}
+        {{- if .Values.gateway.upstreamAuth.clientTLSSecret }}
+        - name: upstream-mtls
+          secret:
+            secretName: {{ .Values.gateway.upstreamAuth.clientTLSSecret }}
+        {{- end }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -104,4 +188,24 @@ spec:
     - name: http
       port: {{ .Values.gateway.service.port | default 80 }}
       targetPort: http
+{{- if $metricsAddr }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $gwName }}-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway-metrics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: gateway
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+{{- end }}
 {{- end }}

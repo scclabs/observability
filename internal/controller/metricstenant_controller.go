@@ -39,8 +39,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -59,11 +61,16 @@ import (
 )
 
 const (
-	condReady                = "Ready"
-	condGrafanaReady         = "GrafanaReady"
-	terminatingForceUnlock   = 2 * time.Minute
-	defaultMaxConcurrentRec  = 8
-	annotationSecretRotateID = "obs.scclabs.dev/rotate-id"
+	condReady                     = "Ready"
+	condGrafanaReady              = "GrafanaReady"
+	condCardinalityWarning        = "CardinalityWarning"
+	terminatingForceUnlock        = 2 * time.Minute
+	defaultMaxConcurrentRec       = 8
+	annotationSecretRotateID      = "obs.scclabs.dev/rotate-id"
+	annotationDashboardNSSelector = "obs.scclabs.dev/namespace-selector"
+	labelExtraCredential          = "obs.scclabs.dev/extra-credential"
+	secretKeyToken                = "token"
+	secretKeyMetricsURL           = "metricsURL"
 )
 
 // MetricsTenantReconciler reconciles MetricsTenant objects, issuing namespace-scoped
@@ -72,6 +79,7 @@ type MetricsTenantReconciler struct {
 	client.Client
 	APIReader       client.Reader
 	Scheme          *runtime.Scheme
+	Recorder        events.EventRecorder
 	ConfigNamespace string
 	ConfigName      string
 	HTTPClient      *http.Client
@@ -84,6 +92,14 @@ type MetricsTenantReconciler struct {
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+
+func (r *MetricsTenantReconciler) recordEvent(obj runtime.Object, eventType, reason, msg string) {
+	if r.Recorder != nil {
+		r.Recorder.Eventf(obj, nil, eventType, reason, reason, "%s", msg)
+	}
+}
 
 func (r *MetricsTenantReconciler) now() time.Time {
 	if r.Now != nil {
@@ -131,24 +147,134 @@ func (r *MetricsTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	orig := mt.DeepCopy()
 	mt.Status.ObservedGeneration = mt.Generation
 
+	effLimits, limErr := computeEffectiveLimits(mt.Spec.Limits, cfg.Gateway.MaxAllowedLimits)
+	if limErr != nil {
+		return r.failTenant(ctx, mt, "InvalidLimits", limErr)
+	}
+	mt.Status.EffectiveLimits = effLimits
+
 	metricsURL := buildMetricsURL(cfg.Gateway.ExternalURL, mt.Namespace)
 	mt.Status.MetricsURL = metricsURL
+	if cfg.Gateway.LogsEnabled {
+		mt.Status.LogsURL = buildSignalURL(cfg.Gateway.ExternalURL, mt.Namespace, "logs")
+	} else {
+		mt.Status.LogsURL = ""
+	}
+	if cfg.Gateway.TracesEnabled {
+		mt.Status.TracesURL = buildSignalURL(cfg.Gateway.ExternalURL, mt.Namespace, "traces")
+	} else {
+		mt.Status.TracesURL = ""
+	}
 
-	userToken, rotated, secretExisted, err := r.ensureUserCredentialsSecret(ctx, mt, metricsURL)
+	now := r.now()
+	allHashes, nextExpiry, nextAutoRotate, reason, credErr := r.reconcileCredentialsAndRotation(ctx, mt, cfg, metricsURL, now)
+	if credErr != nil {
+		return r.failTenant(ctx, mt, reason, credErr)
+	}
+
+	grafStart := time.Now()
+	grafHash, grafStatus, grafErr := r.reconcileGrafana(ctx, mt, ns, cfg)
+	if cfg.Grafana.Enabled && (mt.Spec.Grafana.Enabled == nil || *mt.Spec.Grafana.Enabled) {
+		resLabel := "ok"
+		if grafErr != nil {
+			resLabel = "error"
+		}
+		metricGrafanaSyncDuration.WithLabelValues(resLabel).Observe(time.Since(grafStart).Seconds())
+	}
+	mt.Status.Grafana = grafStatus
+
+	r.applyTenantPhaseStatus(logger, orig, mt, allHashes, grafHash, grafStatus, grafErr)
+
+	if !equality.Semantic.DeepEqual(orig.Status, mt.Status) {
+		if err := r.Status().Patch(ctx, mt, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
+			}
+			return ctrl.Result{}, err
+		}
+	}
+	r.updatePhaseMetrics(ctx)
+
+	if grafErr != nil {
+		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+	}
+	if requeueAfter := computeNextRequeue(mt, cfg, now, nextExpiry, nextAutoRotate); requeueAfter > 0 {
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	}
+	return ctrl.Result{}, nil
+}
+
+func (r *MetricsTenantReconciler) reconcileCredentialsAndRotation(
+	ctx context.Context, mt *obs.MetricsTenant, cfg *config.Config, metricsURL string, now time.Time,
+) ([]obs.CredentialHashEntry, time.Time, time.Time, string, error) {
+	autoRotateInterval, rotErr := parseOptionalPositiveDuration(mt.Spec.CredentialRotation)
+	if rotErr != nil {
+		return nil, time.Time{}, time.Time{}, "InvalidRotationInterval", rotErr
+	}
+	autoRotateDue := autoRotateInterval > 0 && mt.Status.LastRotatedAt != nil && !now.Before(mt.Status.LastRotatedAt.Add(autoRotateInterval))
+
+	userToken, rotated, secretExisted, err := r.ensureUserCredentialsSecret(ctx, mt, metricsURL, autoRotateDue)
 	if err != nil {
-		return r.failTenant(ctx, mt, "CredentialsSecretError", err)
+		return nil, time.Time{}, time.Time{}, "CredentialsSecretError", err
 	}
 	mt.Status.CredentialsSecret = CredentialsSecretName
 
-	now := r.now()
-	rotatePending := rotated || (secretExisted && mt.Spec.RotateID != mt.Status.ActiveRotateID)
-	hashes, nextExpiry := computeUserHashes(mt.Status.UserCredentialHashes, gateway.HashToken(userToken), rotatePending, now, cfg.GracePeriod())
+	manualRotate := secretExisted && mt.Spec.RotateID != mt.Status.ActiveRotateID
+	rotatePending := rotated || manualRotate || autoRotateDue
+	primaryHashes, nextExpiry := computeUserHashes(mt.Status.UserCredentialHashes, gateway.HashToken(userToken), rotatePending, now, cfg.GracePeriod())
 	mt.Status.ActiveRotateID = mt.Spec.RotateID
 
-	grafHash, grafStatus, grafErr := r.reconcileGrafana(ctx, mt, ns, cfg)
-	mt.Status.Grafana = grafStatus
+	if !secretExisted || mt.Status.LastRotatedAt == nil {
+		t := metav1.NewTime(now)
+		mt.Status.LastRotatedAt = &t
+		if !secretExisted {
+			r.recordEvent(mt, corev1.EventTypeNormal, "CredentialIssued", "Issued namespace metrics credentials Secret")
+		}
+	} else if rotated || autoRotateDue {
+		t := metav1.NewTime(now)
+		mt.Status.LastRotatedAt = &t
+		if autoRotateDue {
+			metricCredentialRotations.WithLabelValues("auto").Inc()
+			r.recordEvent(mt, corev1.EventTypeNormal, "CredentialAutoRotated", "Automatically rotated namespace metrics credentials")
+		} else {
+			metricCredentialRotations.WithLabelValues("manual").Inc()
+			r.recordEvent(mt, corev1.EventTypeNormal, "CredentialRotated", "Rotated namespace metrics credentials")
+		}
+	}
 
+	var nextAutoRotate time.Time
+	if autoRotateInterval > 0 && mt.Status.LastRotatedAt != nil {
+		n := metav1.NewTime(mt.Status.LastRotatedAt.Add(autoRotateInterval))
+		mt.Status.NextRotationAt = &n
+		nextAutoRotate = n.Time
+	} else {
+		mt.Status.NextRotationAt = nil
+	}
+
+	extraHashes, extraStatuses, extraExpiry, extraErr := r.reconcileExtraCredentials(ctx, mt, metricsURL, now)
+	if extraErr != nil {
+		return nil, time.Time{}, time.Time{}, "ExtraCredentialsError", extraErr
+	}
+	mt.Status.ExtraCredentials = extraStatuses
+	allHashes := mergeHashEntries(primaryHashes, extraHashes)
+	if !extraExpiry.IsZero() && (nextExpiry.IsZero() || extraExpiry.Before(nextExpiry)) {
+		nextExpiry = extraExpiry
+	}
+	return allHashes, nextExpiry, nextAutoRotate, "", nil
+}
+
+func (r *MetricsTenantReconciler) applyTenantPhaseStatus(
+	logger interface{ Error(error, string, ...any) },
+	orig, mt *obs.MetricsTenant,
+	allHashes []obs.CredentialHashEntry,
+	grafHash string,
+	grafStatus *obs.MetricsTenantGrafanaStatus,
+	grafErr error,
+) {
 	if mt.Spec.Suspend {
+		if orig.Status.Phase != obs.PhaseSuspended {
+			r.recordEvent(mt, corev1.EventTypeNormal, "TenantSuspended", "Suspended metric queries for namespace")
+		}
 		mt.Status.Phase = obs.PhaseSuspended
 		mt.Status.UserCredentialHashes = nil
 		mt.Status.GrafanaCredentialHash = ""
@@ -159,40 +285,48 @@ func (r *MetricsTenantReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			Message:            "metric queries are suspended for this namespace",
 			ObservedGeneration: mt.Generation,
 		})
-	} else {
-		mt.Status.UserCredentialHashes = hashes
-		mt.Status.GrafanaCredentialHash = grafHash
-		msg := "tenant observability credentials and endpoints are ready"
-		if grafErr != nil {
-			logger.Error(grafErr, "Managed Grafana reconciliation failed", "namespace", mt.Namespace)
-			msg = "VictoriaMetrics credentials ready; Managed Grafana degraded"
-		}
-		mt.Status.Phase = obs.PhaseReady
-		meta.SetStatusCondition(&mt.Status.Conditions, metav1.Condition{
-			Type:               condReady,
-			Status:             metav1.ConditionTrue,
-			Reason:             obs.PhaseReady,
-			Message:            msg,
-			ObservedGeneration: mt.Generation,
-		})
+		return
 	}
 
-	if !equality.Semantic.DeepEqual(orig.Status, mt.Status) {
-		if err := r.Status().Patch(ctx, mt, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
-			if apierrors.IsConflict(err) {
-				return ctrl.Result{RequeueAfter: 100 * time.Millisecond}, nil
-			}
-			return ctrl.Result{}, err
+	mt.Status.UserCredentialHashes = allHashes
+	mt.Status.GrafanaCredentialHash = grafHash
+	msg := "tenant observability credentials and endpoints are ready"
+	if grafErr != nil {
+		logger.Error(grafErr, "Managed Grafana reconciliation failed", "namespace", mt.Namespace)
+		msg = "VictoriaMetrics credentials ready; Managed Grafana degraded"
+	} else if (orig.Status.Grafana == nil || orig.Status.Grafana.Phase != obs.PhaseReady) &&
+		grafStatus != nil && grafStatus.Phase == obs.PhaseReady {
+		r.recordEvent(mt, corev1.EventTypeNormal, "GrafanaOrgSynced", fmt.Sprintf("Synced Managed Grafana Org %d", grafStatus.OrgID))
+	}
+	mt.Status.Phase = obs.PhaseReady
+	meta.SetStatusCondition(&mt.Status.Conditions, metav1.Condition{
+		Type:               condReady,
+		Status:             metav1.ConditionTrue,
+		Reason:             obs.PhaseReady,
+		Message:            msg,
+		ObservedGeneration: mt.Generation,
+	})
+}
+
+func computeNextRequeue(mt *obs.MetricsTenant, cfg *config.Config, now, nextExpiry, nextAutoRotate time.Time) time.Duration {
+	var requeueAfter time.Duration
+	consider := func(d time.Duration) {
+		if d > 0 && (requeueAfter == 0 || d < requeueAfter) {
+			requeueAfter = d
 		}
 	}
-	if grafErr != nil {
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-	}
 	if !nextExpiry.IsZero() {
-		wait := max(nextExpiry.Sub(now)+time.Second, time.Second)
-		return ctrl.Result{RequeueAfter: wait}, nil
+		consider(max(nextExpiry.Sub(now)+time.Second, time.Second))
 	}
-	return ctrl.Result{}, nil
+	if !nextAutoRotate.IsZero() {
+		consider(max(nextAutoRotate.Sub(now)+time.Second, time.Second))
+	}
+	if cfg.Grafana.Enabled && (mt.Spec.Grafana.Enabled == nil || *mt.Spec.Grafana.Enabled) {
+		if syncInt := cfg.GrafanaSyncInterval(); syncInt > 0 {
+			consider(jitterDuration(syncInt, mt.Namespace))
+		}
+	}
+	return requeueAfter
 }
 
 func (r *MetricsTenantReconciler) reconcileDelete(ctx context.Context, mt *obs.MetricsTenant, cfg *config.Config) (ctrl.Result, error) {
@@ -230,7 +364,7 @@ func (r *MetricsTenantReconciler) canForceUnlockTerminatingNS(ctx context.Contex
 }
 
 func (r *MetricsTenantReconciler) ensureUserCredentialsSecret(
-	ctx context.Context, mt *obs.MetricsTenant, metricsURL string,
+	ctx context.Context, mt *obs.MetricsTenant, metricsURL string, forceRotate bool,
 ) (string, bool, bool, error) {
 	sec := &corev1.Secret{}
 	key := types.NamespacedName{Namespace: mt.Namespace, Name: CredentialsSecretName}
@@ -241,10 +375,10 @@ func (r *MetricsTenantReconciler) ensureUserCredentialsSecret(
 
 	exists := err == nil
 	secretRotateID, hasRotateAnn := sec.Annotations[annotationSecretRotateID]
-	rotateRequested := mt.Spec.RotateID != mt.Status.ActiveRotateID && (!exists || !hasRotateAnn || secretRotateID != mt.Spec.RotateID)
+	rotateRequested := forceRotate || (mt.Spec.RotateID != mt.Status.ActiveRotateID && (!exists || !hasRotateAnn || secretRotateID != mt.Spec.RotateID))
 	var token string
 	if exists && !rotateRequested {
-		existingTok := string(sec.Data["token"])
+		existingTok := string(sec.Data[secretKeyToken])
 		if strings.HasPrefix(existingTok, gateway.UserTokenPrefix) && len(existingTok) >= len(gateway.UserTokenPrefix)+32 {
 			token = existingTok
 		}
@@ -262,8 +396,8 @@ func (r *MetricsTenantReconciler) ensureUserCredentialsSecret(
 	desired := map[string][]byte{
 		corev1.BasicAuthUsernameKey: []byte(mt.Namespace),
 		corev1.BasicAuthPasswordKey: []byte(token),
-		"token":                     []byte(token),
-		"metricsURL":                []byte(metricsURL),
+		secretKeyToken:              []byte(token),
+		secretKeyMetricsURL:         []byte(metricsURL),
 	}
 	annotations := map[string]string{annotationSecretRotateID: mt.Spec.RotateID}
 	return token, rotated, exists, r.reconcileOwnedSecret(ctx, mt, CredentialsSecretName, corev1.SecretTypeBasicAuth, sec, exists, desired, annotations)
@@ -419,14 +553,40 @@ func (r *MetricsTenantReconciler) reconcileGrafana(
 		return grafHash, r.failGrafanaStatus(mt, "DataSourceSyncFailed", err), err
 	}
 
+	if cfg.Gateway.LogsEnabled {
+		logsURL := buildSignalURL(gwBase, mt.Namespace, "logs")
+		if err := cl.EnsureExtraDataSource(ctx, orgID, grafana.LogsDatasourceUID, grafana.LogsDatasourceName, "victoriametrics-logs-datasource", logsURL, derivedTok); err != nil {
+			return grafHash, r.failGrafanaStatus(mt, "LogsDataSourceSyncFailed", err), err
+		}
+	}
+	if cfg.Gateway.TracesEnabled {
+		tracesURL := buildSignalURL(gwBase, mt.Namespace, "traces")
+		if err := cl.EnsureExtraDataSource(ctx, orgID, grafana.TracesDatasourceUID, grafana.TracesDatasourceName, "tempo", tracesURL, derivedTok); err != nil {
+			return grafHash, r.failGrafanaStatus(mt, "TracesDataSourceSyncFailed", err), err
+		}
+	}
+
 	if cfg.Grafana.Dashboards.Builtin {
-		dashboards, dashErr := r.loadBuiltinDashboards(ctx)
+		dashboards, dashErr := r.loadBuiltinDashboards(ctx, ns)
 		if dashErr != nil {
 			return grafHash, r.failGrafanaStatus(mt, "DashboardLoadFailed", dashErr), dashErr
 		}
 		if err := cl.EnsureDashboards(ctx, orgID, dashboards); err != nil {
 			return grafHash, r.failGrafanaStatus(mt, "DashboardSyncFailed", err), err
 		}
+	}
+
+	if cfg.Grafana.Dashboards.TenantConfigMaps.Enabled {
+		tenantDashboards := r.loadTenantGitOpsDashboards(ctx, mt, cfg)
+		if len(tenantDashboards) > 0 {
+			if err := cl.EnsureDashboardsInFolder(ctx, orgID, grafana.TenantGitOpsFolderUID, grafana.TenantGitOpsFolderTitle, tenantDashboards); err != nil {
+				return grafHash, r.failGrafanaStatus(mt, "TenantDashboardSyncFailed", err), err
+			}
+		}
+	}
+
+	if err := cl.EnsureOrgPreferences(ctx, orgID, mt.Spec.Grafana.HomeDashboardUID, mt.Spec.Grafana.Timezone); err != nil {
+		return grafHash, r.failGrafanaStatus(mt, "OrgPreferencesSyncFailed", err), err
 	}
 
 	grafExtURL := buildGrafanaOrgURL(cfg.Grafana.ExternalURL, orgID)
@@ -561,16 +721,23 @@ func (r *MetricsTenantReconciler) buildGrafanaClient(ctx context.Context, cfg *c
 	return grafana.NewClient(cfg.Grafana.AdminURL, user, pass, r.HTTPClient)
 }
 
-func (r *MetricsTenantReconciler) loadBuiltinDashboards(ctx context.Context) ([]grafana.DashboardSpec, error) {
+func (r *MetricsTenantReconciler) loadBuiltinDashboards(ctx context.Context, ns *corev1.Namespace) ([]grafana.DashboardSpec, error) {
 	list := &corev1.ConfigMapList{}
 	if err := r.List(ctx, list, client.InNamespace(r.ConfigNamespace), client.MatchingLabels{
 		LabelDashboardConfigMap: valueTrue,
 	}); err != nil {
 		return nil, err
 	}
+	nsLabels := labels.Set(ns.Labels)
 	var out []grafana.DashboardSpec
 	for i := range list.Items {
 		cm := &list.Items[i]
+		if selRaw := strings.TrimSpace(cm.Annotations[annotationDashboardNSSelector]); selRaw != "" {
+			sel, selErr := labels.Parse(selRaw)
+			if selErr != nil || !sel.Matches(nsLabels) {
+				continue
+			}
+		}
 		keys := make([]string, 0, len(cm.Data))
 		for k := range cm.Data {
 			if strings.HasSuffix(k, ".json") {
@@ -589,8 +756,280 @@ func (r *MetricsTenantReconciler) loadBuiltinDashboards(ctx context.Context) ([]
 	return out, nil
 }
 
+func (r *MetricsTenantReconciler) loadTenantGitOpsDashboards(ctx context.Context, mt *obs.MetricsTenant, cfg *config.Config) []grafana.DashboardSpec {
+	list := &corev1.ConfigMapList{}
+	if err := r.apiReader().List(ctx, list, client.InNamespace(mt.Namespace), client.MatchingLabels{
+		LabelDashboardConfigMap: valueTrue,
+	}); err != nil {
+		return nil
+	}
+	allowedDS := []string{grafana.DatasourceUID}
+	if cfg.Gateway.LogsEnabled {
+		allowedDS = append(allowedDS, grafana.LogsDatasourceUID)
+	}
+	if cfg.Gateway.TracesEnabled {
+		allowedDS = append(allowedDS, grafana.TracesDatasourceUID)
+	}
+	maxCount := cfg.Grafana.Dashboards.TenantConfigMaps.MaxPerNamespace
+	maxBytes := cfg.Grafana.Dashboards.TenantConfigMaps.MaxBytes
+
+	var out []grafana.DashboardSpec
+	for i := range list.Items {
+		cm := &list.Items[i]
+		keys := make([]string, 0, len(cm.Data))
+		for k := range cm.Data {
+			if strings.HasSuffix(k, ".json") {
+				keys = append(keys, k)
+			}
+		}
+		slices.SortFunc(keys, cmp.Compare[string])
+		for _, k := range keys {
+			if len(out) >= maxCount {
+				return out
+			}
+			raw := []byte(cm.Data[k])
+			if len(raw) > maxBytes {
+				r.recordEvent(mt, corev1.EventTypeWarning, "TenantDashboardRejected",
+					fmt.Sprintf("ConfigMap %s key %s exceeds max size %d bytes", cm.Name, k, maxBytes))
+				continue
+			}
+			if err := grafana.ValidateTenantDashboardJSON(raw, allowedDS); err != nil {
+				r.recordEvent(mt, corev1.EventTypeWarning, "TenantDashboardRejected",
+					fmt.Sprintf("ConfigMap %s key %s rejected: %s", cm.Name, k, sanitizeErrorMessage(err)))
+				continue
+			}
+			uid := strings.TrimSuffix(k, ".json")
+			out = append(out, grafana.DashboardSpec{UID: uid, RawJSON: raw})
+		}
+	}
+	return out
+}
+
+func (r *MetricsTenantReconciler) reconcileExtraCredentials(
+	ctx context.Context, mt *obs.MetricsTenant, metricsURL string, now time.Time,
+) ([]obs.CredentialHashEntry, []obs.ExtraCredentialStatus, time.Time, error) {
+	prevByName := make(map[string]obs.ExtraCredentialStatus, len(mt.Status.ExtraCredentials))
+	for _, st := range mt.Status.ExtraCredentials {
+		prevByName[st.Name] = st
+	}
+
+	desiredNames := make(map[string]struct{}, len(mt.Spec.ExtraCredentials))
+	var (
+		hashes      []obs.CredentialHashEntry
+		statuses    []obs.ExtraCredentialStatus
+		earliestExp time.Time
+	)
+
+	for _, spec := range mt.Spec.ExtraCredentials {
+		secName := CredentialsSecretName + "-" + spec.Name
+		desiredNames[secName] = struct{}{}
+
+		sec := &corev1.Secret{}
+		key := types.NamespacedName{Namespace: mt.Namespace, Name: secName}
+		err := r.Get(ctx, key, sec)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return nil, nil, time.Time{}, err
+		}
+		exists := err == nil
+		prev := prevByName[spec.Name]
+		secretRotateID, hasRotateAnn := sec.Annotations[annotationSecretRotateID]
+		rotateRequested := spec.RotateID != prev.ActiveRotateID && (!exists || !hasRotateAnn || secretRotateID != spec.RotateID)
+
+		var token string
+		if exists && !rotateRequested {
+			existingTok := string(sec.Data[secretKeyToken])
+			if strings.HasPrefix(existingTok, gateway.UserTokenPrefix) && len(existingTok) >= len(gateway.UserTokenPrefix)+32 {
+				token = existingTok
+			}
+		}
+		rotated := false
+		if token == "" {
+			raw, randErr := randomHex(24)
+			if randErr != nil {
+				return nil, nil, time.Time{}, randErr
+			}
+			token = gateway.UserTokenPrefix + raw
+			rotated = exists && rotateRequested
+		}
+
+		desired := map[string][]byte{
+			corev1.BasicAuthUsernameKey: []byte(mt.Namespace),
+			corev1.BasicAuthPasswordKey: []byte(token),
+			secretKeyToken:              []byte(token),
+			secretKeyMetricsURL:         []byte(metricsURL),
+		}
+		anns := map[string]string{annotationSecretRotateID: spec.RotateID}
+		if err := r.reconcileOwnedSecretWithLabels(ctx, mt, secName, corev1.SecretTypeBasicAuth, sec, exists, desired, anns, map[string]string{
+			labelManagedBy:       managedByValue,
+			labelExtraCredential: spec.Name,
+		}); err != nil {
+			return nil, nil, time.Time{}, err
+		}
+
+		lastRot := prev.LastRotatedAt
+		if !exists || rotated || lastRot == nil {
+			t := metav1.NewTime(now)
+			lastRot = &t
+		}
+		statuses = append(statuses, obs.ExtraCredentialStatus{
+			Name:           spec.Name,
+			SecretName:     secName,
+			ActiveRotateID: spec.RotateID,
+			LastRotatedAt:  lastRot,
+			ExpiresAt:      spec.ExpiresAt,
+		})
+
+		if spec.ExpiresAt == nil || now.Before(spec.ExpiresAt.Time) {
+			hashes = append(hashes, obs.CredentialHashEntry{
+				Hash:      gateway.HashToken(token),
+				ExpiresAt: spec.ExpiresAt,
+			})
+			if spec.ExpiresAt != nil && (earliestExp.IsZero() || spec.ExpiresAt.Time.Before(earliestExp)) {
+				earliestExp = spec.ExpiresAt.Time
+			}
+		}
+	}
+
+	// Clean up removed extra credential Secrets.
+	secList := &corev1.SecretList{}
+	if err := r.List(ctx, secList, client.InNamespace(mt.Namespace), client.MatchingLabels{labelManagedBy: managedByValue}); err == nil {
+		for i := range secList.Items {
+			s := &secList.Items[i]
+			if s.Labels[labelExtraCredential] == "" {
+				continue
+			}
+			if _, keep := desiredNames[s.Name]; !keep {
+				_ = r.Delete(ctx, s)
+			}
+		}
+	}
+
+	return hashes, statuses, earliestExp, nil
+}
+
+func (r *MetricsTenantReconciler) reconcileOwnedSecretWithLabels(
+	ctx context.Context,
+	mt *obs.MetricsTenant,
+	name string,
+	secretType corev1.SecretType,
+	existing *corev1.Secret,
+	exists bool,
+	desired map[string][]byte,
+	annotations map[string]string,
+	lbls map[string]string,
+) error {
+	if !exists {
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   mt.Namespace,
+				Name:        name,
+				Annotations: annotations,
+				Labels:      lbls,
+			},
+			Type: secretType,
+			Data: desired,
+		}
+		if err := controllerutil.SetControllerReference(mt, sec, r.Scheme); err != nil {
+			return err
+		}
+		return r.Create(ctx, sec)
+	}
+	if secretDataContains(existing.Data, desired) &&
+		annotationsMatch(existing.Annotations, annotations) &&
+		annotationsMatch(existing.Labels, lbls) {
+		return nil
+	}
+	orig := existing.DeepCopy()
+	if existing.Labels == nil {
+		existing.Labels = map[string]string{}
+	}
+	maps.Copy(existing.Labels, lbls)
+	if len(annotations) > 0 {
+		if existing.Annotations == nil {
+			existing.Annotations = map[string]string{}
+		}
+		maps.Copy(existing.Annotations, annotations)
+	}
+	if existing.Data == nil {
+		existing.Data = map[string][]byte{}
+	}
+	maps.Copy(existing.Data, desired)
+	return r.Patch(ctx, existing, client.MergeFrom(orig))
+}
+
+func mergeHashEntries(primary, extra []obs.CredentialHashEntry) []obs.CredentialHashEntry {
+	if len(extra) == 0 {
+		return primary
+	}
+	seen := make(map[string]struct{}, len(primary)+len(extra))
+	out := make([]obs.CredentialHashEntry, 0, len(primary)+len(extra))
+	for _, e := range primary {
+		seen[e.Hash] = struct{}{}
+		out = append(out, e)
+	}
+	for _, e := range extra {
+		if _, dup := seen[e.Hash]; dup {
+			continue
+		}
+		seen[e.Hash] = struct{}{}
+		out = append(out, e)
+	}
+	return out
+}
+
+func parseOptionalPositiveDuration(rot *obs.CredentialRotationSpec) (time.Duration, error) {
+	if rot == nil || strings.TrimSpace(rot.AutoRotateInterval) == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(rot.AutoRotateInterval))
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid spec.credentialRotation.autoRotateInterval %q", rot.AutoRotateInterval)
+	}
+	return d, nil
+}
+
+func buildSignalURL(externalBase, namespace, signal string) string {
+	base := strings.TrimRight(strings.TrimSpace(externalBase), "/")
+	if base == "" {
+		return ""
+	}
+	return base + "/ns/" + url.PathEscape(namespace) + "/" + signal
+}
+
+func jitterDuration(base time.Duration, key string) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	sum := sha256.Sum256([]byte(key))
+	pct := int(sum[0]) % 20 // 0..19% jitter
+	return base + (base*time.Duration(pct))/100
+}
+
+func (r *MetricsTenantReconciler) updatePhaseMetrics(ctx context.Context) {
+	list := &obs.MetricsTenantList{}
+	if err := r.List(ctx, list); err != nil {
+		return
+	}
+	counts := map[string]float64{
+		obs.PhaseReady:        0,
+		obs.PhaseProvisioning: 0,
+		obs.PhaseSuspended:    0,
+		obs.PhaseFailed:       0,
+	}
+	for i := range list.Items {
+		p := list.Items[i].Status.Phase
+		if p != "" {
+			counts[p]++
+		}
+	}
+	for p, c := range counts {
+		metricTenantsByPhase.WithLabelValues(p).Set(c)
+	}
+}
+
 func (r *MetricsTenantReconciler) failGrafanaStatus(mt *obs.MetricsTenant, reason string, err error) *obs.MetricsTenantGrafanaStatus {
 	safeMsg := sanitizeErrorMessage(err)
+	r.recordEvent(mt, corev1.EventTypeWarning, reason, safeMsg)
 	meta.SetStatusCondition(&mt.Status.Conditions, metav1.Condition{
 		Type:               condGrafanaReady,
 		Status:             metav1.ConditionFalse,
@@ -610,6 +1049,8 @@ func (r *MetricsTenantReconciler) failGrafanaStatus(mt *obs.MetricsTenant, reaso
 }
 
 func (r *MetricsTenantReconciler) failTenant(ctx context.Context, mt *obs.MetricsTenant, reason string, err error) (ctrl.Result, error) {
+	safeMsg := sanitizeErrorMessage(err)
+	r.recordEvent(mt, corev1.EventTypeWarning, reason, safeMsg)
 	orig := mt.DeepCopy()
 	mt.Status.ObservedGeneration = mt.Generation
 	mt.Status.Phase = obs.PhaseFailed
@@ -617,7 +1058,7 @@ func (r *MetricsTenantReconciler) failTenant(ctx context.Context, mt *obs.Metric
 		Type:               condReady,
 		Status:             metav1.ConditionFalse,
 		Reason:             reason,
-		Message:            sanitizeErrorMessage(err),
+		Message:            safeMsg,
 		ObservedGeneration: mt.Generation,
 	})
 	if !equality.Semantic.DeepEqual(orig.Status, mt.Status) {

@@ -64,6 +64,48 @@ spec:
           spec:
             description: MetricsTenantSpec defines the desired state of MetricsTenant.
             properties:
+              credentialRotation:
+                description: credentialRotation configures automatic periodic rotation
+                  of observability-credentials.
+                properties:
+                  autoRotateInterval:
+                    description: |-
+                      autoRotateInterval triggers automatic rotation after this duration (e.g. "2160h" for 90 days).
+                      Empty disables automatic rotation.
+                    type: string
+                type: object
+              extraCredentials:
+                description: extraCredentials provisions up to 5 additional independently
+                  revocable read-only Secrets.
+                items:
+                  description: ExtraCredentialSpec defines an additional independently
+                    revocable read-only credential Secret.
+                  properties:
+                    expiresAt:
+                      description: expiresAt optionally sets an expiration time after
+                        which this credential is rejected.
+                      format: date-time
+                      type: string
+                    name:
+                      description: name uniquely identifies this extra credential
+                        (generates Secret observability-credentials-<name>).
+                      maxLength: 32
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    rotateID:
+                      description: rotateID triggers rotation of this specific extra
+                        credential when changed.
+                      maxLength: 128
+                      type: string
+                  required:
+                  - name
+                  type: object
+                maxItems: 5
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               grafana:
                 description: grafana configures managed Grafana Organization provisioning
                   for this namespace.
@@ -90,11 +132,60 @@ spec:
                     description: enabled overrides the platform default for provisioning
                       a managed Grafana Org.
                     type: boolean
+                  homeDashboardUID:
+                    description: homeDashboardUID optionally sets the default home
+                      dashboard UID for this Org.
+                    maxLength: 64
+                    type: string
                   localUser:
                     description: |-
                       localUser controls whether a per-namespace local Grafana account Secret is created.
                       Defaults to platform config grafana.localUser.enabled.
                     type: boolean
+                  timezone:
+                    description: timezone optionally sets the default timezone for
+                      this Org (e.g. "utc", "browser", "Asia/Shanghai").
+                    maxLength: 64
+                    type: string
+                type: object
+              limits:
+                description: limits optionally overrides per-tenant gateway query
+                  and cardinality quotas (clamped by platform maxAllowedLimits).
+                properties:
+                  burst:
+                    description: burst sets the token bucket burst capacity (0 inherits
+                      gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxActiveSeries:
+                    description: maxActiveSeries sets the cardinality warning threshold
+                      for this tenant (0 inherits platform default).
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  maxConcurrent:
+                    description: maxConcurrent caps concurrent in-flight queries (0
+                      inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxPoints:
+                    description: maxPoints bounds (end - start)/step points on query_range
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxRange:
+                    description: maxRange bounds (end - start) query span (e.g. "336h";
+                      empty inherits gateway default).
+                    type: string
+                  qps:
+                    description: qps caps sustained queries per second per tenant
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
                 type: object
               rotateID:
                 description: |-
@@ -114,6 +205,11 @@ spec:
               activeRotateID:
                 description: activeRotateID records the last processed spec.rotateID.
                 type: string
+              activeSeries:
+                description: activeSeries reports the latest observed active time
+                  series count for this namespace.
+                format: int64
+                type: integer
               conditions:
                 items:
                   description: Condition contains details for one aspect of the current
@@ -177,6 +273,69 @@ spec:
                 description: credentialsSecret is the Secret name in this namespace
                   holding Basic/Bearer credentials.
                 type: string
+              effectiveLimits:
+                description: effectiveLimits reports the platform-clamped limits enforced
+                  by observability-gateway.
+                properties:
+                  burst:
+                    description: burst sets the token bucket burst capacity (0 inherits
+                      gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxActiveSeries:
+                    description: maxActiveSeries sets the cardinality warning threshold
+                      for this tenant (0 inherits platform default).
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  maxConcurrent:
+                    description: maxConcurrent caps concurrent in-flight queries (0
+                      inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxPoints:
+                    description: maxPoints bounds (end - start)/step points on query_range
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxRange:
+                    description: maxRange bounds (end - start) query span (e.g. "336h";
+                      empty inherits gateway default).
+                    type: string
+                  qps:
+                    description: qps caps sustained queries per second per tenant
+                      (0 inherits gateway default).
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
+              extraCredentials:
+                description: extraCredentials reports the status of provisioned extra
+                  read-only credentials.
+                items:
+                  description: ExtraCredentialStatus reports the provisioned state
+                    of an extra credential.
+                  properties:
+                    activeRotateID:
+                      type: string
+                    expiresAt:
+                      format: date-time
+                      type: string
+                    lastRotatedAt:
+                      format: date-time
+                      type: string
+                    name:
+                      type: string
+                    secretName:
+                      type: string
+                  required:
+                  - name
+                  - secretName
+                  type: object
+                type: array
               grafana:
                 description: grafana reports managed Grafana Organization state.
                 properties:
@@ -209,15 +368,33 @@ spec:
                 description: grafanaCredentialHash holds the SHA-256 digest of the
                   internal Managed Grafana datasource token.
                 type: string
+              lastRotatedAt:
+                description: lastRotatedAt records when the primary credential was
+                  last created or rotated.
+                format: date-time
+                type: string
+              logsURL:
+                description: logsURL is the optional namespace-scoped VictoriaLogs
+                  query endpoint when multi-signal logs are enabled.
+                type: string
               metricsURL:
                 description: metricsURL is the namespace-scoped Prometheus-compatible
                   query endpoint.
+                type: string
+              nextRotationAt:
+                description: nextRotationAt records when the next automatic rotation
+                  is scheduled (when autoRotateInterval is set).
+                format: date-time
                 type: string
               observedGeneration:
                 format: int64
                 type: integer
               phase:
                 description: phase is Provisioning, Ready, Suspended, or Failed.
+                type: string
+              tracesURL:
+                description: tracesURL is the optional namespace-scoped traces query
+                  endpoint when multi-signal traces are enabled.
                 type: string
               userCredentialHashes:
                 description: userCredentialHashes holds active and grace-period SHA-256
