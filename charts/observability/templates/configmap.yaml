@@ -10,18 +10,43 @@ data:
     gateway:
       internalURL: {{ include "observability.internalGatewayURL" . | quote }}
       externalURL: {{ .Values.gateway.externalURL | quote }}
+      logsEnabled: {{ ne (.Values.gateway.logsUpstreamURL | default "") "" }}
+      tracesEnabled: {{ ne (.Values.gateway.tracesUpstreamURL | default "") "" }}
       rotationGracePeriod: {{ .Values.gateway.rotationGracePeriod | default "5m" | quote }}
+      {{- with .Values.gateway.maxAllowedLimits }}
+      maxAllowedLimits:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
     grafana:
       enabled: {{ .Values.grafana.enabled }}
       adminURL: {{ .Values.grafana.adminURL | quote }}
       externalURL: {{ .Values.grafana.externalURL | quote }}
       adminSecretName: {{ .Values.grafana.adminSecretName | quote }}
       orgPrefix: {{ .Values.grafana.orgPrefix | default "ns:" | quote }}
+      viewOrgPrefix: {{ .Values.grafana.viewOrgPrefix | default "view:" | quote }}
       defaultRole: {{ .Values.grafana.defaultRole | default "Viewer" | quote }}
+      syncInterval: {{ .Values.grafana.syncInterval | default "30m" | quote }}
       localUser:
         enabled: {{ .Values.grafana.localUser.enabled }}
       dashboards:
         builtin: {{ .Values.grafana.dashboards.builtin }}
+        tenantConfigMaps:
+          enabled: {{ .Values.grafana.dashboards.tenantConfigMaps.enabled | default false }}
+          maxPerNamespace: {{ .Values.grafana.dashboards.tenantConfigMaps.maxPerNamespace | default 20 }}
+          maxBytes: {{ .Values.grafana.dashboards.tenantConfigMaps.maxBytes | default 524288 }}
+    alerting:
+      backend: {{ .Values.alerting.backend | default "none" | quote }}
+      maxRulesPerNamespace: {{ .Values.alerting.maxRulesPerNamespace | default 50 }}
+      minInterval: {{ .Values.alerting.minInterval | default "15s" | quote }}
+      {{- with .Values.alerting.ruleLabels }}
+      ruleLabels:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    cardinalityMonitor:
+      enabled: {{ .Values.cardinalityMonitor.enabled | default false }}
+      upstreamURL: {{ .Values.cardinalityMonitor.upstreamURL | default .Values.gateway.upstreamURL | quote }}
+      interval: {{ .Values.cardinalityMonitor.interval | default "5m" | quote }}
+      defaultMaxActiveSeries: {{ .Values.cardinalityMonitor.defaultMaxActiveSeries | default 100000 }}
 {{- if and .Values.grafana.enabled .Values.grafana.dashboards.builtin }}
 ---
 apiVersion: v1

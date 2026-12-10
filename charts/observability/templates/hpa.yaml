@@ -1,0 +1,25 @@
+{{- if and .Values.gateway.enabled .Values.gateway.upstreamURL .Values.gateway.autoscaling.enabled }}
+{{- $gwName := include "observability.gatewayName" . -}}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $gwName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $gwName }}
+  minReplicas: {{ .Values.gateway.autoscaling.minReplicas | default 2 }}
+  maxReplicas: {{ .Values.gateway.autoscaling.maxReplicas | default 10 }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.gateway.autoscaling.targetCPUUtilizationPercentage | default 70 }}
+{{- end }}

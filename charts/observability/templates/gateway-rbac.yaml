@@ -20,7 +20,7 @@ metadata:
 rules:
   {{- if .Values.gateway.auth.crdCredentials }}
   - apiGroups: ["obs.scclabs.dev"]
-    resources: ["metricstenants"]
+    resources: ["metricstenants", "metricsviews"]
     verbs: ["get", "list", "watch"]
   {{- end }}
   {{- if .Values.gateway.auth.k8sTokenReview }}

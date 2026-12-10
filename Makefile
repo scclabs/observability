@@ -37,7 +37,7 @@ help: ## Display this help.
 .PHONY: manifests
 manifests: controller-gen ## Generate CRD and RBAC manifests and sync into charts/observability/templates/crd.yaml.
 	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd paths="./..." output:crd:artifacts:config=config/crd/bases output:rbac:artifacts:config=config/rbac
-	cp config/crd/bases/obs.scclabs.dev_metricstenants.yaml charts/observability/templates/crd.yaml
+	@awk 'FNR==1 && NR!=1 {print "---"} {print}' config/crd/bases/*.yaml > charts/observability/templates/crd.yaml
 
 .PHONY: generate
 generate: controller-gen ## Generate DeepCopy methods.

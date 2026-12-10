@@ -37,7 +37,12 @@ var (
 )
 
 func addKnownTypes(scheme *runtime.Scheme) error {
-	scheme.AddKnownTypes(GroupVersion, &MetricsTenant{}, &MetricsTenantList{})
+	scheme.AddKnownTypes(
+		GroupVersion,
+		&MetricsTenant{}, &MetricsTenantList{},
+		&TenantAlertRule{}, &TenantAlertRuleList{},
+		&MetricsView{}, &MetricsViewList{},
+	)
 	metav1.AddToGroupVersion(scheme, GroupVersion)
 	return nil
 }

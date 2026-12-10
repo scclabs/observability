@@ -1,5 +1,7 @@
 {{- $fullName := include "observability.fullname" . -}}
 {{- $tag := .Values.manager.image.tag | default .Chart.AppVersion -}}
+{{- $metricsEnabled := .Values.manager.metrics.enabled | default false -}}
+{{- $metricsPort := .Values.manager.metrics.port | default 8080 -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -41,6 +43,10 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.manager.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -53,12 +59,20 @@ spec:
             - --health-probe-bind-address=:8081
             - --config-namespace={{ .Release.Namespace }}
             - --config-name={{ $fullName }}-config
+            {{- if $metricsEnabled }}
+            - --metrics-bind-address=:{{ $metricsPort }}
+            - --metrics-secure={{ .Values.manager.metrics.secure | default false }}
+            {{- end }}
             {{- if .Values.manager.leaderElection }}
             - --leader-elect
             {{- end }}
           ports:
             - name: healthz
               containerPort: 8081
+            {{- if $metricsEnabled }}
+            - name: metrics
+              containerPort: {{ $metricsPort }}
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -78,3 +92,23 @@ spec:
               drop: ["ALL"]
           resources:
             {{- toYaml .Values.manager.resources | nindent 12 }}
+{{- if $metricsEnabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullName }}-manager-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    app.kubernetes.io/component: manager-metrics
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: manager
+  ports:
+    - name: metrics
+      port: {{ $metricsPort }}
+      targetPort: metrics
+{{- end }}

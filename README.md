@@ -6,9 +6,11 @@
 
 | 组件 / CRD | 说明 |
 | --- | --- |
-| `observability-manager` | 控制面算子：监听 `obs.scclabs.dev/enabled=true` 标签与 `MetricsTenant` CRD，签发/轮换凭据 `Secret` 并无状态调谐托管 Grafana |
-| `observability-gateway` | 无状态数据面查询网关（零 `Secret` 权限）：校验 CRD 哈希 / K8s `TokenReview` / KubePort 凭据，剥离 `extra_*` 并强制注入 `extra_label=namespace=<ns>` |
-| `MetricsTenant`（简称 `mt`） | 每 Namespace 单例（`metadata.name == "default"`），暴露监控端点、凭据 `Secret` 名称与托管 Grafana 状态 |
+| `observability-manager` | 控制面算子：监听 `obs.scclabs.dev/enabled=true` 标签、`MetricsTenant`、`TenantAlertRule` 与 `MetricsView` CRD，签发/自动轮换凭据、编译隔离告警规则、监控租户基数并无状态调谐托管 Grafana |
+| `observability-gateway` | 无状态数据面查询网关（零 `Secret` 权限）：校验 CRD/View 哈希、K8s `TokenReview` 与 KubePort 凭据，提供 QPS 限流、审计与独立 `/metrics`，剥离 `extra_*` 并强制注入租户隔离边界（Metrics/Logs/Traces） |
+| `MetricsTenant`（简称 `mt`） | 每 Namespace 单例（`metadata.name == "default"`），暴露监控端点、主/附加凭据、限流配额、基数状态与托管 Grafana 状态 |
+| `TenantAlertRule`（简称 `tar`） | 租户自服务告警规则，经 AST 校验与 `namespace` 强制注入后编译为 `VMRule` 或 `PrometheusRule` |
+| `MetricsView`（简称 `mv`） | 平台命名空间受控的跨命名空间只读聚合视图，签发 `obs_v_*` 凭据并可选编排独立视图 Grafana Org |
 
 ## 快速开始
 
@@ -33,3 +35,4 @@ kubectl -n my-project get mt default
 | [安装与配置](./docs/deployment.md) | Helm Chart 参数、Gateway API `HTTPRoute` / `Ingress` 暴露与上游采集要求 |
 | [多租户 Grafana 接入](./docs/grafana.md) | 用户自建 Grafana 对接、平台托管 Grafana 防越权隔离、OIDC 与本地账号 |
 | [开发与排障](./docs/development.md) | 本地构建、envtest 测试、代码生成与常见状态排查 |
+| [常见功能扩展实施方案](./docs/feature-implementation-plan.md) | 自身可观测性、限流审计、租户告警、自动轮换、GitOps 大盘、跨命名空间视图与多信号演进方案 |

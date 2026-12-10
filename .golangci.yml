@@ -33,11 +33,12 @@ linters:
         gateway-stdlib-only:
           files:
             - "**/internal/gateway/*.go"
+            - "**/internal/promqlguard/*.go"
           deny:
             - pkg: "k8s.io/**"
-              desc: internal/gateway core must remain stdlib-only; put K8s watch/TokenReview adapters in internal/gateway/k8sstore
+              desc: internal/gateway and internal/promqlguard core must remain stdlib-only; put K8s watch/TokenReview adapters in internal/gateway/k8sstore
             - pkg: "sigs.k8s.io/**"
-              desc: internal/gateway must never import controller-runtime
+              desc: internal/gateway and internal/promqlguard must never import controller-runtime
             - pkg: "github.com/scclabs/observability/internal/controller/**"
               desc: data-plane gateway must not import control-plane reconcilers
     revive:

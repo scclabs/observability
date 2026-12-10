@@ -43,7 +43,9 @@ import (
 const (
 	UserTokenPrefix    = "obs_u_"
 	GrafanaTokenPrefix = "obs_g_"
+	ViewTokenPrefix    = "obs_v_"
 	sha256Prefix       = "sha256:"
+	defaultAudience    = "metrics"
 
 	defaultJWKSRefreshInterval = 5 * time.Minute
 	minJWKSRefreshGap          = 10 * time.Second
@@ -85,6 +87,15 @@ func ParseHashDigest(hash string) ([32]byte, bool) {
 	return out, true
 }
 
+// TenantLimits holds optional per-tenant or per-view gateway quota overrides.
+type TenantLimits struct {
+	QPS           int
+	Burst         int
+	MaxConcurrent int
+	MaxRange      time.Duration
+	MaxPoints     int
+}
+
 // TenantRecord holds the non-sensitive credential digests projected from a MetricsTenant CR.
 type TenantRecord struct {
 	Suspended               bool
@@ -92,11 +103,29 @@ type TenantRecord struct {
 	GrafanaCredentialHash   string
 	GrafanaCredentialDigest [32]byte
 	HasGrafanaDigest        bool
+	Limits                  TenantLimits
 }
 
 // TenantStore looks up MetricsTenant credential digests in memory.
 type TenantStore interface {
 	LookupTenant(namespace string) (TenantRecord, bool)
+	HasSynced() bool
+}
+
+// ViewRecord holds the non-sensitive credential digests and namespace allowlist projected from a MetricsView CR.
+type ViewRecord struct {
+	Suspended               bool
+	Namespaces              []string
+	UserCredentialHashes    []HashEntry
+	GrafanaCredentialHash   string
+	GrafanaCredentialDigest [32]byte
+	HasGrafanaDigest        bool
+	Limits                  TenantLimits
+}
+
+// ViewStore looks up MetricsView records in memory.
+type ViewStore interface {
+	LookupView(name string) (ViewRecord, bool)
 	HasSynced() bool
 }
 
@@ -115,6 +144,8 @@ func HashToken(token string) string {
 type AuthConfig struct {
 	// Store provides in-memory MetricsTenant credential hash lookups (CRD-native mode).
 	Store TenantStore
+	// ViewStore optionally provides in-memory MetricsView lookups for /view/{name}/prometheus.
+	ViewStore ViewStore
 	// Reviewer optionally validates in-cluster Kubernetes ServiceAccount tokens.
 	Reviewer TokenReviewer
 	// KubeportURL optionally enables kp-apiserver /v1/auth/verify and Ed25519 STS JWKS.
@@ -127,6 +158,8 @@ type AuthConfig struct {
 	CacheTTL time.Duration
 	// HTTPClient optionally overrides the HTTP client used to call kp-apiserver.
 	HTTPClient *http.Client
+	// Metrics optionally records auth cache hit/miss counters.
+	Metrics *Metrics
 	// Now optionally overrides the clock for tests.
 	Now func() time.Time
 }
@@ -169,12 +202,14 @@ type cachedAuth struct {
 // Authenticator verifies CRD-native tokens, K8s ServiceAccount tokens, and optional KubePort tokens.
 type Authenticator struct {
 	store         TenantStore
+	viewStore     ViewStore
 	reviewer      TokenReviewer
 	kubeportURL   string
 	expectedAud   string
 	requiredScope string
 	cacheTTL      time.Duration
 	client        *http.Client
+	metrics       *Metrics
 	now           func() time.Time
 
 	jwksMu          sync.RWMutex
@@ -204,7 +239,7 @@ func NewAuthenticator(cfg AuthConfig) (*Authenticator, error) {
 	}
 	aud := strings.TrimSpace(cfg.ExpectedAudience)
 	if aud == "" {
-		aud = "metrics"
+		aud = defaultAudience
 	}
 	scope := strings.TrimSpace(cfg.RequiredScope)
 	if scope == "" {
@@ -231,12 +266,14 @@ func NewAuthenticator(cfg AuthConfig) (*Authenticator, error) {
 	}
 	return &Authenticator{
 		store:         cfg.Store,
+		viewStore:     cfg.ViewStore,
 		reviewer:      cfg.Reviewer,
 		kubeportURL:   kpBase,
 		expectedAud:   aud,
 		requiredScope: scope,
 		cacheTTL:      ttl,
 		client:        cl,
+		metrics:       cfg.Metrics,
 		now:           nowFn,
 		jwksKeys:      map[string]ed25519.PublicKey{},
 		cacheMap:      make(map[authCacheKey]*list.Element, 128),
@@ -249,7 +286,74 @@ func (a *Authenticator) Ready() bool {
 	if a.store != nil && !a.store.HasSynced() {
 		return false
 	}
+	if a.viewStore != nil && !a.viewStore.HasSynced() {
+		return false
+	}
 	return true
+}
+
+// LookupTenantLimits returns per-tenant limit overrides if configured in the CRD cache.
+func (a *Authenticator) LookupTenantLimits(ns string) TenantLimits {
+	if a.store == nil {
+		return TenantLimits{}
+	}
+	rec, ok := a.store.LookupTenant(ns)
+	if !ok {
+		return TenantLimits{}
+	}
+	return rec.Limits
+}
+
+// AuthenticateView validates view-scoped credentials (obs_v_* or obs_g_*) for /view/{viewName}/prometheus.
+func (a *Authenticator) AuthenticateView(_ context.Context, cred ExtractedCredential, viewName string) (Identity, ViewRecord, error) {
+	token := strings.TrimSpace(cred.Token)
+	if token == "" {
+		return Identity{}, ViewRecord{}, &AuthError{Status: http.StatusUnauthorized, Message: "missing Basic auth, Bearer token, or X-Api-Key"}
+	}
+	if a.viewStore == nil {
+		return Identity{}, ViewRecord{}, &AuthError{Status: http.StatusNotFound, Message: "metrics views are not enabled"}
+	}
+	if cred.IsBasic && cred.BasicUser != "" &&
+		cred.BasicUser != viewName && cred.BasicUser != defaultAudience && cred.BasicUser != "prometheus" {
+		return Identity{}, ViewRecord{}, &AuthError{Status: http.StatusForbidden, Message: "Basic auth username does not match requested view"}
+	}
+	rec, exists := a.viewStore.LookupView(viewName)
+	if !exists {
+		return Identity{}, ViewRecord{}, &AuthError{Status: http.StatusUnauthorized, Message: msgInvalidOrExpiredCred}
+	}
+	if rec.Suspended {
+		return Identity{}, ViewRecord{}, &AuthError{Status: http.StatusForbidden, Message: fmt.Sprintf("metrics access for view %q is suspended", viewName)}
+	}
+	if len(rec.Namespaces) == 0 {
+		return Identity{}, ViewRecord{}, &AuthError{Status: http.StatusForbidden, Message: fmt.Sprintf("view %q has no resolved namespaces", viewName)}
+	}
+
+	sum := sha256.Sum256([]byte(token))
+	now := a.now()
+
+	if strings.HasPrefix(token, GrafanaTokenPrefix) {
+		if matchDigestOrHash(sum, rec.GrafanaCredentialDigest, rec.HasGrafanaDigest, rec.GrafanaCredentialHash) {
+			return Identity{User: "grafana@view:" + viewName, Namespace: viewName, Kind: "view-grafana"}, rec, nil
+		}
+		return Identity{}, ViewRecord{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid managed Grafana view credential"}
+	}
+	if !strings.HasPrefix(token, ViewTokenPrefix) {
+		return Identity{}, ViewRecord{}, &AuthError{Status: http.StatusUnauthorized, Message: msgInvalidOrExpiredCred}
+	}
+	matched := false
+	for i := range rec.UserCredentialHashes {
+		entry := &rec.UserCredentialHashes[i]
+		if !entry.ExpiresAt.IsZero() && !now.Before(entry.ExpiresAt) {
+			continue
+		}
+		if matchDigestOrHash(sum, entry.Digest, entry.HasDigest, entry.Hash) {
+			matched = true
+		}
+	}
+	if !matched {
+		return Identity{}, ViewRecord{}, &AuthError{Status: http.StatusUnauthorized, Message: msgInvalidOrExpiredCred}
+	}
+	return Identity{User: "view:" + viewName, Namespace: viewName, Kind: "view-user"}, rec, nil
 }
 
 // Authenticate validates cred for the requested namespace pathNS.
@@ -262,7 +366,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, cred ExtractedCredenti
 		return Identity{}, &AuthError{Status: http.StatusBadRequest, Message: "namespace path segment is required"}
 	}
 	if cred.IsBasic && cred.BasicUser != "" &&
-		cred.BasicUser != pathNS && cred.BasicUser != "metrics" && cred.BasicUser != "prometheus" {
+		cred.BasicUser != pathNS && cred.BasicUser != defaultAudience && cred.BasicUser != "prometheus" {
 		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "Basic auth username does not match requested namespace"}
 	}
 
@@ -583,15 +687,18 @@ func (a *Authenticator) loadCache(key authCacheKey, now time.Time) (cachedAuth, 
 	defer a.cacheMu.Unlock()
 	elem, ok := a.cacheMap[key]
 	if !ok {
+		a.metrics.IncAuthCache("miss")
 		return cachedAuth{}, false
 	}
 	entry := elem.Value.(*cachedAuth)
 	if !now.Before(entry.expiresAt) {
 		a.cacheLRU.Remove(elem)
 		delete(a.cacheMap, key)
+		a.metrics.IncAuthCache("miss")
 		return cachedAuth{}, false
 	}
 	a.cacheLRU.MoveToFront(elem)
+	a.metrics.IncAuthCache("hit")
 	return *entry, true
 }
 

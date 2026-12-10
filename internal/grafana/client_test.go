@@ -351,3 +351,34 @@ func TestGrafanaClientGuardrailsIdempotencyAndRetainProtection(t *testing.T) {
 		t.Fatal("client must never invoke stateful /api/user/using endpoint")
 	}
 }
+
+func TestValidateTenantDashboardJSONAndMainOrgGuards(t *testing.T) {
+	valid := []byte(`{"uid":"my-app","title":"App","panels":[{"id":1,"datasource":{"type":"prometheus","uid":"prometheus"}}]}`)
+	if err := ValidateTenantDashboardJSON(valid, []string{DatasourceUID}); err != nil {
+		t.Fatalf("valid tenant dashboard rejected: %v", err)
+	}
+
+	disallowed := []byte(`{"uid":"evil","panels":[{"id":1,"datasource":{"type":"prometheus","uid":"other-ds"}}]}`)
+	if err := ValidateTenantDashboardJSON(disallowed, []string{DatasourceUID}); err == nil {
+		t.Fatal("expected error for disallowed datasource UID")
+	}
+
+	inlineURL := []byte(`{"uid":"ssrf","panels":[{"id":1,"datasource":{"uid":"prometheus","url":"http://169.254.169.254"}}]}`)
+	if err := ValidateTenantDashboardJSON(inlineURL, []string{DatasourceUID}); err == nil {
+		t.Fatal("expected error for inline datasource url")
+	}
+
+	cl, err := NewClient("http://127.0.0.1:1", "admin", "secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cl.EnsureOrgPreferences(t.Context(), 1, "dash", "utc"); !errors.Is(err, ErrMainOrgForbidden) {
+		t.Fatalf("EnsureOrgPreferences(1) = %v, want ErrMainOrgForbidden", err)
+	}
+	if err := cl.EnsureExtraDataSource(t.Context(), 1, LogsDatasourceUID, LogsDatasourceName, "loki", "http://gw/ns/a/logs", "tok"); !errors.Is(err, ErrMainOrgForbidden) {
+		t.Fatalf("EnsureExtraDataSource(1) = %v, want ErrMainOrgForbidden", err)
+	}
+	if err := cl.EnsureDashboardsInFolder(t.Context(), 1, TenantGitOpsFolderUID, TenantGitOpsFolderTitle, nil); !errors.Is(err, ErrMainOrgForbidden) {
+		t.Fatalf("EnsureDashboardsInFolder(1) = %v, want ErrMainOrgForbidden", err)
+	}
+}

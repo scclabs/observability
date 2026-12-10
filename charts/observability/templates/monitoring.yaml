@@ -1,0 +1,94 @@
+{{- $fullName := include "observability.fullname" . -}}
+{{- $gwName := include "observability.gatewayName" . -}}
+{{- $interval := .Values.monitoring.interval | default "30s" -}}
+{{- if .Values.monitoring.serviceMonitor.enabled }}
+{{- if and .Values.gateway.enabled .Values.gateway.upstreamURL (.Values.gateway.metricsListenAddr | default ":9090") }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $gwName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: gateway-metrics
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $interval }}
+{{- end }}
+{{- if .Values.manager.metrics.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $fullName }}-manager
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: manager-metrics
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $interval }}
+{{- end }}
+{{- end }}
+{{- if .Values.monitoring.vmServiceScrape.enabled }}
+{{- if and .Values.gateway.enabled .Values.gateway.upstreamURL (.Values.gateway.metricsListenAddr | default ":9090") }}
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: {{ $gwName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: gateway-metrics
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $interval }}
+{{- end }}
+{{- if .Values.manager.metrics.enabled }}
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: {{ $fullName }}-manager
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "observability.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: manager-metrics
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ $interval }}
+{{- end }}
+{{- end }}

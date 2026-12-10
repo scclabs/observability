@@ -19,6 +19,8 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,26 +38,30 @@ import (
 	"sync"
 	"time"
 
+	"github.com/scclabs/observability/internal/promqlguard"
 	"github.com/scclabs/observability/pkg/version"
 )
 
 const (
-	defaultMaxRange        = 14 * 24 * time.Hour
-	defaultMaxPoints       = 11000
-	defaultMaxConcurrentNS = 8
-	defaultUpstreamTimeout = 30 * time.Second
-	maxFormBodyBytes       = 1 << 20 // 1 MiB
-	maxTrackedNamespaces   = 4096
-	maxMatchSelectors      = 64
-	proxyCopyBufferBytes   = 32 << 10 // 32 KiB
-	namespaceLabelName     = "namespace"
-	keyStatus              = "status"
+	defaultMaxRange           = 14 * 24 * time.Hour
+	defaultMaxPoints          = 11000
+	defaultMaxConcurrentNS    = 8
+	defaultUpstreamTimeout    = 30 * time.Second
+	defaultSlowQueryThreshold = 2 * time.Second
+	maxFormBodyBytes          = 1 << 20 // 1 MiB
+	maxTrackedNamespaces      = 4096
+	maxMatchSelectors         = 64
+	maxAuditExprLen           = 512
+	proxyCopyBufferBytes      = 32 << 10 // 32 KiB
+	namespaceLabelName        = "namespace"
+	keyStatus                 = "status"
 
 	minUnixTimeSec = -62135596800 // 0001-01-01T00:00:00Z
 	maxUnixTimeSec = 253402300799 // 9999-12-31T23:59:59Z
 	maxStepSeconds = 100 * 365 * 86400
 
-	msgPostMustBeForm = "POST requests must use application/x-www-form-urlencoded"
+	msgPostMustBeForm  = "POST requests must use application/x-www-form-urlencoded"
+	msgInvalidURLQuery = "invalid URL query parameters"
 )
 
 type preparedReqKey struct{}
@@ -65,6 +71,22 @@ type preparedUpstream struct {
 	rawQuery string
 	formBody string
 	hasForm  bool
+	exprHint string
+}
+
+type routeKind uint8
+
+const (
+	routeMetrics routeKind = iota + 1
+	routeViewMetrics
+	routeLogs
+	routeTraces
+)
+
+type parsedRoute struct {
+	kind    routeKind
+	target  string // namespace or view name
+	apiPath string
 }
 
 type proxyBufferPool struct {
@@ -93,47 +115,74 @@ func (p *proxyBufferPool) Put(b []byte) {
 	}
 }
 
-// Config configures the stateless VictoriaMetrics tenant query gateway.
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+// Config configures the stateless VictoriaMetrics/multi-signal tenant query gateway.
 type Config struct {
 	UpstreamURL               string
+	LogsUpstreamURL           string
+	TracesUpstreamURL         string
 	Auth                      *Authenticator
+	Metrics                   *Metrics
 	MaxRange                  time.Duration
 	MaxPoints                 int
 	MaxConcurrentPerNamespace int
+	DefaultQPS                int
+	DefaultBurst              int
 	UpstreamTimeout           time.Duration
+	SlowQueryThreshold        time.Duration
+	AuditLog                  bool
 	Transport                 http.RoundTripper
 	Log                       *slog.Logger
 }
 
 // Gateway is the HTTP handler for observability-gateway.
 type Gateway struct {
-	upstream        *url.URL
-	upstreamPrefix  string
-	auth            *Authenticator
-	maxRange        time.Duration
-	maxPoints       int
-	maxConcurrentNS int
-	upstreamTimeout time.Duration
-	proxy           *httputil.ReverseProxy
-	log             *slog.Logger
-	now             func() time.Time
+	upstream           *url.URL
+	upstreamPrefix     string
+	auth               *Authenticator
+	metrics            *Metrics
+	rateLimiter        *rateLimiter
+	maxRange           time.Duration
+	maxPoints          int
+	maxConcurrentNS    int
+	defaultQPS         int
+	defaultBurst       int
+	upstreamTimeout    time.Duration
+	slowQueryThreshold time.Duration
+	auditLog           bool
+	proxy              *httputil.ReverseProxy
+	logsProxy          *httputil.ReverseProxy
+	tracesProxy        *httputil.ReverseProxy
+	log                *slog.Logger
+	now                func() time.Time
 
 	mu     sync.Mutex
 	inFlgt map[string]int
 }
 
-// New constructs a VictoriaMetrics tenant query gateway.
+// New constructs a VictoriaMetrics (and optional Logs/Traces) tenant query gateway.
 func New(cfg *Config) (*Gateway, error) {
 	if cfg == nil {
 		return nil, errors.New("gateway: Config is required")
 	}
-	rawUp := strings.TrimSpace(cfg.UpstreamURL)
-	if rawUp == "" {
-		return nil, errors.New("gateway: UpstreamURL is required")
-	}
-	u, err := url.Parse(rawUp)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("gateway: invalid UpstreamURL %q", rawUp)
+	target, prefix, err := parseUpstreamURL("UpstreamURL", cfg.UpstreamURL)
+	if err != nil {
+		return nil, err
 	}
 	if cfg.Auth == nil {
 		return nil, errors.New("gateway: Auth is required")
@@ -154,13 +203,15 @@ func New(cfg *Config) (*Gateway, error) {
 	if timeout <= 0 {
 		timeout = defaultUpstreamTimeout
 	}
+	slowThreshold := cfg.SlowQueryThreshold
+	if slowThreshold <= 0 {
+		slowThreshold = defaultSlowQueryThreshold
+	}
 	log := cfg.Log
 	if log == nil {
 		log = slog.Default()
 	}
 
-	prefix := strings.TrimRight(u.Path, "/")
-	target := &url.URL{Scheme: u.Scheme, Host: u.Host}
 	transport := cfg.Transport
 	if transport == nil {
 		transport = &http.Transport{
@@ -179,30 +230,68 @@ func New(cfg *Config) (*Gateway, error) {
 	}
 
 	gw := &Gateway{
-		upstream:        target,
-		upstreamPrefix:  prefix,
-		auth:            cfg.Auth,
-		maxRange:        maxRange,
-		maxPoints:       maxPoints,
-		maxConcurrentNS: maxConc,
-		upstreamTimeout: timeout,
-		log:             log,
-		now:             time.Now,
-		inFlgt:          map[string]int{},
+		upstream:           target,
+		upstreamPrefix:     prefix,
+		auth:               cfg.Auth,
+		metrics:            cfg.Metrics,
+		rateLimiter:        newRateLimiter(maxTrackedNamespaces),
+		maxRange:           maxRange,
+		maxPoints:          maxPoints,
+		maxConcurrentNS:    maxConc,
+		defaultQPS:         cfg.DefaultQPS,
+		defaultBurst:       cfg.DefaultBurst,
+		upstreamTimeout:    timeout,
+		slowQueryThreshold: slowThreshold,
+		auditLog:           cfg.AuditLog,
+		log:                log,
+		now:                time.Now,
+		inFlgt:             map[string]int{},
 	}
 
-	rp := &httputil.ReverseProxy{
+	gw.proxy = newReverseProxy(target, prefix, transport, log, "VictoriaMetrics")
+
+	if rawLogs := strings.TrimSpace(cfg.LogsUpstreamURL); rawLogs != "" {
+		lt, lp, lerr := parseUpstreamURL("LogsUpstreamURL", rawLogs)
+		if lerr != nil {
+			return nil, lerr
+		}
+		gw.logsProxy = newReverseProxy(lt, lp, transport, log, "VictoriaLogs")
+	}
+	if rawTraces := strings.TrimSpace(cfg.TracesUpstreamURL); rawTraces != "" {
+		tt, tp, terr := parseUpstreamURL("TracesUpstreamURL", rawTraces)
+		if terr != nil {
+			return nil, terr
+		}
+		gw.tracesProxy = newReverseProxy(tt, tp, transport, log, "Traces")
+	}
+	return gw, nil
+}
+
+func parseUpstreamURL(name, raw string) (*url.URL, string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, "", fmt.Errorf("gateway: %s is required", name)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, "", fmt.Errorf("gateway: invalid %s %q", name, trimmed)
+	}
+	return &url.URL{Scheme: u.Scheme, Host: u.Host}, strings.TrimRight(u.Path, "/"), nil
+}
+
+func newReverseProxy(target *url.URL, prefix string, transport http.RoundTripper, log *slog.Logger, backendName string) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
 		Transport:  transport,
 		BufferPool: newProxyBufferPool(),
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			prep, _ := pr.In.Context().Value(preparedReqKey{}).(preparedUpstream)
 			pr.Out.URL = &url.URL{
-				Scheme:   gw.upstream.Scheme,
-				Host:     gw.upstream.Host,
-				Path:     gw.upstreamPrefix + prep.apiPath,
+				Scheme:   target.Scheme,
+				Host:     target.Host,
+				Path:     prefix + prep.apiPath,
 				RawQuery: prep.rawQuery,
 			}
-			pr.Out.Host = gw.upstream.Host
+			pr.Out.Host = target.Host
 			pr.Out.RequestURI = ""
 			stripSensitiveHeaders(pr.Out.Header)
 			if prep.hasForm {
@@ -217,21 +306,19 @@ func New(cfg *Config) (*Gateway, error) {
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, proxyErr error) {
 			if errors.Is(proxyErr, context.DeadlineExceeded) {
-				writeJSONError(w, http.StatusGatewayTimeout, "upstream VictoriaMetrics query timed out")
+				writeJSONError(w, http.StatusGatewayTimeout, "upstream "+backendName+" query timed out")
 				return
 			}
 			if errors.Is(proxyErr, context.Canceled) {
 				return
 			}
-			log.Warn("gateway: upstream proxy error", "path", r.URL.Path, "err", proxyErr.Error())
-			writeJSONError(w, http.StatusBadGateway, "upstream VictoriaMetrics unavailable")
+			log.Warn("gateway: upstream proxy error", "backend", backendName, "path", r.URL.Path, "err", proxyErr.Error())
+			writeJSONError(w, http.StatusBadGateway, "upstream "+backendName+" unavailable")
 		},
 	}
-	gw.proxy = rp
-	return gw, nil
 }
 
-// ServeHTTP handles health probes and tenant-isolated VictoriaMetrics queries.
+// ServeHTTP handles health probes and tenant-isolated VictoriaMetrics/Logs/Traces queries.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
@@ -256,45 +343,80 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pathNS, apiPath, err := parseTenantMetricsPath(r.URL.Path, r.URL.RawPath)
+	start := g.now()
+	route, err := parseRoute(r.URL.Path, r.URL.RawPath)
 	if err != nil {
+		g.metrics.ObserveRequest("invalid", http.StatusNotFound, "none", g.now().Sub(start))
 		writeJSONError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	if !isAllowedMetricsRoute(r.Method, apiPath) {
-		writeJSONError(w, http.StatusForbidden, "endpoint "+r.Method+" "+apiPath+" is not exposed by observability-gateway")
+
+	if !g.isAllowedRoute(r.Method, route) {
+		g.metrics.IncGuardRejection("endpoint_forbidden")
+		g.metrics.ObserveRequest(route.apiPath, http.StatusForbidden, "none", g.now().Sub(start))
+		g.emitAudit(r, route.target, "", "none", route.apiPath, http.StatusForbidden, "endpoint_forbidden")
+		writeJSONError(w, http.StatusForbidden, "endpoint "+r.Method+" "+route.apiPath+" is not exposed by observability-gateway")
 		return
 	}
 
 	cred := extractCredential(r)
-	id, authErr := g.auth.Authenticate(r.Context(), cred, pathNS)
+	id, allowedNamespaces, limits, authErr := g.authenticateRoute(r.Context(), cred, route)
 	if authErr != nil {
 		if ae, ok := errors.AsType[*AuthError](authErr); ok {
+			reason := classifyAuthReason(ae)
+			g.metrics.IncAuthFailure(reason)
+			g.metrics.ObserveRequest(route.apiPath, ae.Status, "none", g.now().Sub(start))
+			g.emitAudit(r, route.target, "", "none", route.apiPath, ae.Status, reason)
 			writeJSONError(w, ae.Status, ae.Message)
 			return
 		}
-		g.log.Warn("gateway: auth backend error", "namespace", pathNS, "err", authErr.Error())
+		g.log.Warn("gateway: auth backend error", "target", route.target, "err", authErr.Error())
+		g.metrics.ObserveRequest(route.apiPath, http.StatusBadGateway, "none", g.now().Sub(start))
 		writeJSONError(w, http.StatusBadGateway, "authentication service unavailable")
 		return
 	}
-	ns := id.Namespace
-	if ns == "" || ns != pathNS {
-		writeJSONError(w, http.StatusForbidden, "verified namespace mismatch")
+
+	slotKey := routeSlotKey(route)
+	effQPS, effBurst, effConc, effMaxRange, effMaxPoints := g.effectiveLimits(limits)
+
+	if !g.rateLimiter.Allow(slotKey, effQPS, effBurst, g.now()) {
+		g.metrics.IncGuardRejection("rate_limited")
+		g.metrics.ObserveRequest(route.apiPath, http.StatusTooManyRequests, id.Kind, g.now().Sub(start))
+		g.emitAudit(r, route.target, id.User, id.Kind, route.apiPath, http.StatusTooManyRequests, "rate_limited")
+		w.Header().Set("Retry-After", "1")
+		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("tenant %s exceeded rate limit (%d req/s)", route.target, effQPS))
 		return
 	}
 
-	if !g.acquireNamespaceSlot(ns) {
-		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("namespace %s exceeded %d concurrent metric queries", ns, g.maxConcurrentNS))
+	if !g.acquireNamespaceSlot(slotKey, effConc) {
+		g.metrics.IncGuardRejection("concurrency_limited")
+		g.metrics.ObserveRequest(route.apiPath, http.StatusTooManyRequests, id.Kind, g.now().Sub(start))
+		g.emitAudit(r, route.target, id.User, id.Kind, route.apiPath, http.StatusTooManyRequests, "concurrency_limited")
+		w.Header().Set("Retry-After", "1")
+		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("namespace %s exceeded %d concurrent metric queries", route.target, effConc))
 		return
 	}
-	defer g.releaseNamespaceSlot(ns)
+	g.metrics.IncInflight()
+	defer func() {
+		g.metrics.DecInflight()
+		g.releaseNamespaceSlot(slotKey)
+	}()
 
-	prep, prepErr := g.prepareUpstreamParams(r, apiPath, ns)
+	prep, proxy, prepErr := g.prepareRouteUpstream(r, route, allowedNamespaces, effMaxRange, effMaxPoints)
 	if prepErr != nil {
 		if qe, ok := errors.AsType[*QueryError](prepErr); ok {
+			reason := "query_invalid"
+			if qe.Status == http.StatusForbidden {
+				reason = "promql_forbidden"
+			}
+			g.metrics.IncGuardRejection(reason)
+			g.metrics.ObserveRequest(route.apiPath, qe.Status, id.Kind, g.now().Sub(start))
+			g.emitAudit(r, route.target, id.User, id.Kind, route.apiPath, qe.Status, reason)
 			writeJSONError(w, qe.Status, qe.Message)
 			return
 		}
+		g.metrics.IncGuardRejection(classifyGuardReason(prepErr))
+		g.metrics.ObserveRequest(route.apiPath, http.StatusBadRequest, id.Kind, g.now().Sub(start))
 		writeJSONError(w, http.StatusBadRequest, prepErr.Error())
 		return
 	}
@@ -302,38 +424,223 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), g.upstreamTimeout)
 	defer cancel()
 	ctx = context.WithValue(ctx, preparedReqKey{}, prep)
-	g.proxy.ServeHTTP(w, r.WithContext(ctx))
+	cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+	proxy.ServeHTTP(cw, r.WithContext(ctx))
+
+	dur := g.now().Sub(start)
+	g.metrics.ObserveRequest(route.apiPath, cw.status, id.Kind, dur)
+	if dur >= g.slowQueryThreshold {
+		g.emitSlowQuery(route.target, id, route.apiPath, cw.status, dur, prep.exprHint)
+	}
 }
 
-func parseTenantMetricsPath(rawPath, rawEscaped string) (namespace, apiPath string, err error) {
+func (g *Gateway) authenticateRoute(ctx context.Context, cred ExtractedCredential, route parsedRoute) (Identity, []string, TenantLimits, error) {
+	if route.kind == routeViewMetrics {
+		id, rec, err := g.auth.AuthenticateView(ctx, cred, route.target)
+		if err != nil {
+			return Identity{}, nil, TenantLimits{}, err
+		}
+		return id, rec.Namespaces, rec.Limits, nil
+	}
+	id, err := g.auth.Authenticate(ctx, cred, route.target)
+	if err != nil {
+		return Identity{}, nil, TenantLimits{}, err
+	}
+	if id.Namespace == "" || id.Namespace != route.target {
+		return Identity{}, nil, TenantLimits{}, &AuthError{Status: http.StatusForbidden, Message: "verified namespace mismatch"}
+	}
+	return id, []string{id.Namespace}, g.auth.LookupTenantLimits(id.Namespace), nil
+}
+
+func (g *Gateway) isAllowedRoute(method string, route parsedRoute) bool {
+	switch route.kind {
+	case routeMetrics, routeViewMetrics:
+		return isAllowedMetricsRoute(method, route.apiPath)
+	case routeLogs:
+		return g.logsProxy != nil && isAllowedLogsRoute(method, route.apiPath)
+	case routeTraces:
+		return g.tracesProxy != nil && isAllowedTracesRoute(method, route.apiPath)
+	default:
+		return false
+	}
+}
+
+func (g *Gateway) prepareRouteUpstream(
+	r *http.Request, route parsedRoute, allowedNamespaces []string, maxRange time.Duration, maxPoints int,
+) (preparedUpstream, *httputil.ReverseProxy, error) {
+	switch route.kind {
+	case routeMetrics:
+		prep, err := g.prepareUpstreamParams(r, route.apiPath, allowedNamespaces, maxRange, maxPoints)
+		return prep, g.proxy, err
+	case routeViewMetrics:
+		prep, err := g.prepareUpstreamParams(r, route.apiPath, allowedNamespaces, maxRange, maxPoints)
+		return prep, g.proxy, err
+	case routeLogs:
+		if g.logsProxy == nil {
+			return preparedUpstream{}, nil, &QueryError{Status: http.StatusNotFound, Message: "logs upstream is not configured"}
+		}
+		prep, err := g.prepareLogsUpstreamParams(r, route.apiPath, allowedNamespaces[0])
+		return prep, g.logsProxy, err
+	case routeTraces:
+		if g.tracesProxy == nil {
+			return preparedUpstream{}, nil, &QueryError{Status: http.StatusNotFound, Message: "traces upstream is not configured"}
+		}
+		prep, err := g.prepareTracesUpstreamParams(r, route.apiPath, allowedNamespaces[0])
+		return prep, g.tracesProxy, err
+	default:
+		return preparedUpstream{}, nil, &QueryError{Status: http.StatusNotFound, Message: "unsupported route"}
+	}
+}
+
+func (g *Gateway) effectiveLimits(lim TenantLimits) (qps, burst, maxConc int, maxRange time.Duration, maxPoints int) {
+	qps = g.defaultQPS
+	if lim.QPS > 0 {
+		qps = lim.QPS
+	}
+	burst = g.defaultBurst
+	if lim.Burst > 0 {
+		burst = lim.Burst
+	}
+	maxConc = g.maxConcurrentNS
+	if lim.MaxConcurrent > 0 {
+		maxConc = lim.MaxConcurrent
+	}
+	maxRange = g.maxRange
+	if lim.MaxRange > 0 {
+		maxRange = lim.MaxRange
+	}
+	maxPoints = g.maxPoints
+	if lim.MaxPoints > 0 {
+		maxPoints = lim.MaxPoints
+	}
+	return qps, burst, maxConc, maxRange, maxPoints
+}
+
+func routeSlotKey(route parsedRoute) string {
+	if route.kind == routeViewMetrics {
+		return "view:" + route.target
+	}
+	return "ns:" + route.target
+}
+
+func (g *Gateway) emitAudit(r *http.Request, target, principal, authKind, apiPath string, status int, reason string) {
+	if !g.auditLog {
+		return
+	}
+	g.log.Warn("gateway: security audit",
+		"target", target,
+		"principal", principal,
+		"authKind", authKind,
+		"method", r.Method,
+		"endpoint", normalizeMetricEndpoint(apiPath),
+		"status", status,
+		"reason", reason,
+		"remoteAddr", r.RemoteAddr,
+	)
+}
+
+func (g *Gateway) emitSlowQuery(target string, id Identity, apiPath string, status int, dur time.Duration, exprHint string) {
+	expr := exprHint
+	if len(expr) > maxAuditExprLen {
+		expr = expr[:maxAuditExprLen] + "..."
+	}
+	sum := sha256.Sum256([]byte(exprHint))
+	g.log.Info("gateway: slow query",
+		"target", target,
+		"principal", id.User,
+		"authKind", id.Kind,
+		"endpoint", normalizeMetricEndpoint(apiPath),
+		"status", status,
+		"durationMs", dur.Milliseconds(),
+		"queryHash", hex.EncodeToString(sum[:8]),
+		"expr", expr,
+	)
+}
+
+func classifyAuthReason(ae *AuthError) string {
+	msg := strings.ToLower(ae.Message)
+	switch {
+	case strings.Contains(msg, "suspended"):
+		return "suspended"
+	case strings.Contains(msg, "mismatch") || strings.Contains(msg, "not match"):
+		return "namespace_mismatch"
+	case ae.Status == http.StatusForbidden:
+		return "forbidden"
+	default:
+		return "invalid_token"
+	}
+}
+
+func classifyGuardReason(err error) string {
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "query span"):
+		return "range_exceeded"
+	case strings.Contains(msg, "points"):
+		return "points_exceeded"
+	default:
+		return "query_invalid"
+	}
+}
+
+func parseRoute(rawPath, rawEscaped string) (parsedRoute, error) {
 	if rawEscaped != "" && hasUnsafeRawPath(rawEscaped) {
-		return "", "", errors.New("invalid escaped path segment")
+		return parsedRoute{}, errors.New("invalid escaped path segment")
 	}
 	if hasControlOrSlashBypass(rawPath) {
-		return "", "", errors.New("invalid path segment")
+		return parsedRoute{}, errors.New("invalid path segment")
 	}
 	trimmed := strings.TrimPrefix(rawPath, "/")
+	if rest, isView := strings.CutPrefix(trimmed, "view/"); isView {
+		viewName, tail, ok := strings.Cut(rest, "/")
+		if !ok || !isValidNamespaceName(viewName) {
+			return parsedRoute{}, errors.New("invalid view name in path")
+		}
+		const promPrefix = "prometheus/"
+		if !strings.HasPrefix(tail, promPrefix) {
+			return parsedRoute{}, errors.New("expected path /view/{name}/prometheus/api/v1/<endpoint>")
+		}
+		tail = strings.TrimPrefix(tail, promPrefix)
+		if tail == "" {
+			return parsedRoute{}, errors.New("missing Prometheus API path")
+		}
+		api := "/" + tail
+		if path.Clean(api) != api {
+			return parsedRoute{}, errors.New("invalid path segment")
+		}
+		return parsedRoute{kind: routeViewMetrics, target: viewName, apiPath: api}, nil
+	}
+
 	if !strings.HasPrefix(trimmed, "ns/") {
-		return "", "", errors.New("expected path /ns/{namespace}/prometheus/api/v1/<endpoint>")
+		return parsedRoute{}, errors.New("expected path /ns/{namespace}/prometheus/api/v1/<endpoint>")
 	}
 	rest := strings.TrimPrefix(trimmed, "ns/")
 	ns, tail, ok := strings.Cut(rest, "/")
 	if !ok || !isValidNamespaceName(ns) {
-		return "", "", errors.New("invalid namespace in path")
+		return parsedRoute{}, errors.New("invalid namespace in path")
 	}
-	const promPrefix = "prometheus/"
-	if !strings.HasPrefix(tail, promPrefix) {
-		return "", "", errors.New("expected path /ns/{namespace}/prometheus/api/v1/<endpoint>")
+	var kind routeKind
+	switch {
+	case strings.HasPrefix(tail, "prometheus/"):
+		kind = routeMetrics
+		tail = strings.TrimPrefix(tail, "prometheus/")
+	case strings.HasPrefix(tail, "logs/"):
+		kind = routeLogs
+		tail = strings.TrimPrefix(tail, "logs/")
+	case strings.HasPrefix(tail, "traces/"):
+		kind = routeTraces
+		tail = strings.TrimPrefix(tail, "traces/")
+	default:
+		return parsedRoute{}, errors.New("expected path /ns/{namespace}/prometheus/api/v1/<endpoint>")
 	}
-	tail = strings.TrimPrefix(tail, promPrefix)
 	if tail == "" {
-		return "", "", errors.New("missing Prometheus API path")
+		return parsedRoute{}, errors.New("missing API path")
 	}
 	api := "/" + tail
 	if path.Clean(api) != api {
-		return "", "", errors.New("invalid path segment")
+		return parsedRoute{}, errors.New("invalid path segment")
 	}
-	return ns, api, nil
+	return parsedRoute{kind: kind, target: ns, apiPath: api}, nil
 }
 
 func hasUnsafeRawPath(raw string) bool {
@@ -371,21 +678,7 @@ func hasControlOrSlashBypass(p string) bool {
 }
 
 func isValidNamespaceName(ns string) bool {
-	if ns == "" || len(ns) > 63 {
-		return false
-	}
-	for i := range len(ns) {
-		c := ns[i]
-		isLower := c >= 'a' && c <= 'z'
-		isDigit := c >= '0' && c <= '9'
-		if !isLower && !isDigit && c != '-' {
-			return false
-		}
-		if (i == 0 || i == len(ns)-1) && c == '-' {
-			return false
-		}
-	}
-	return true
+	return promqlguard.IsValidNamespaceName(ns)
 }
 
 func isAllowedMetricsRoute(method, apiPath string) bool {
@@ -425,10 +718,12 @@ func isValidLabelName(name string) bool {
 	return true
 }
 
-func (g *Gateway) prepareUpstreamParams(r *http.Request, apiPath, ns string) (preparedUpstream, error) {
+func (g *Gateway) prepareUpstreamParams(
+	r *http.Request, apiPath string, allowedNamespaces []string, maxRange time.Duration, maxPoints int,
+) (preparedUpstream, error) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: "invalid URL query parameters"}
+		return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: msgInvalidURLQuery}
 	}
 
 	var form url.Values
@@ -470,16 +765,21 @@ func (g *Gateway) prepareUpstreamParams(r *http.Request, apiPath, ns string) (pr
 	}
 
 	checkPoints := apiPath == "/api/v1/query_range"
-	if err := g.validateRangeGuardrails(q, form, checkPoints); err != nil {
+	if err := g.validateRangeGuardrails(q, form, checkPoints, maxRange, maxPoints); err != nil {
 		return preparedUpstream{}, err
 	}
 
-	if err := enforceValuesPromQL(q, ns); err != nil {
+	exprHint, err := enforceValuesPromQL(q, allowedNamespaces)
+	if err != nil {
 		return preparedUpstream{}, err
 	}
 	if form != nil {
-		if err := enforceValuesPromQL(form, ns); err != nil {
-			return preparedUpstream{}, err
+		formHint, formErr := enforceValuesPromQL(form, allowedNamespaces)
+		if formErr != nil {
+			return preparedUpstream{}, formErr
+		}
+		if exprHint == "" {
+			exprHint = formHint
 		}
 	}
 	if len(q["match[]"])+len(form["match[]"]) > maxMatchSelectors {
@@ -487,40 +787,61 @@ func (g *Gateway) prepareUpstreamParams(r *http.Request, apiPath, ns string) (pr
 	}
 
 	stripExtraLabelParams(q)
-	extraVal := namespaceLabelName + "=" + ns
-	q.Set("extra_label", extraVal)
+	injectNamespaceGuardParam(q, allowedNamespaces)
 
 	prep := preparedUpstream{
 		apiPath:  apiPath,
 		rawQuery: q.Encode(),
+		exprHint: exprHint,
 	}
 	if isFormPOST {
 		if form == nil {
 			form = url.Values{}
 		}
 		stripExtraLabelParams(form)
-		form.Set("extra_label", extraVal)
+		injectNamespaceGuardParam(form, allowedNamespaces)
 		prep.formBody = form.Encode()
 		prep.hasForm = true
 	}
 	return prep, nil
 }
 
-func enforceValuesPromQL(vals url.Values, ns string) error {
+func injectNamespaceGuardParam(vals url.Values, allowedNamespaces []string) {
+	if len(allowedNamespaces) == 1 {
+		vals.Set("extra_label", namespaceLabelName+"="+allowedNamespaces[0])
+		return
+	}
+	rx := promqlguard.BuildNamespacesRegex(allowedNamespaces)
+	vals.Set("extra_filters[]", fmt.Sprintf(`{%s=~%q}`, namespaceLabelName, rx))
+}
+
+func enforceValuesPromQL(vals url.Values, allowedNamespaces []string) (string, error) {
+	var firstExpr string
 	for _, key := range []string{"query", "match[]"} {
 		items, ok := vals[key]
 		if !ok {
 			continue
 		}
 		for idx, rawExpr := range items {
-			rewritten, err := EnforcePromQLTenant(rawExpr, ns)
+			var (
+				rewritten string
+				err       error
+			)
+			if len(allowedNamespaces) == 1 {
+				rewritten, err = EnforcePromQLTenant(rawExpr, allowedNamespaces[0])
+			} else {
+				rewritten, err = EnforcePromQLNamespaces(rawExpr, allowedNamespaces)
+			}
 			if err != nil {
-				return err
+				return "", err
 			}
 			items[idx] = rewritten
+			if firstExpr == "" {
+				firstExpr = rewritten
+			}
 		}
 	}
-	return nil
+	return firstExpr, nil
 }
 
 func stripExtraLabelParams(vals url.Values) {
@@ -550,7 +871,7 @@ func hasPrefixFold(s, prefix string) bool {
 	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
-func (g *Gateway) validateRangeGuardrails(q, form url.Values, checkPoints bool) error {
+func (g *Gateway) validateRangeGuardrails(q, form url.Values, checkPoints bool, maxRange time.Duration, maxPoints int) error {
 	startStr, err := singleUniqueParam(q, form, "start")
 	if err != nil {
 		return err
@@ -592,13 +913,13 @@ func (g *Gateway) validateRangeGuardrails(q, form url.Values, checkPoints bool) 
 		return errors.New("end timestamp must not be before start timestamp")
 	}
 	span := endT.Sub(startT)
-	if span > g.maxRange {
-		return fmt.Errorf("query span %s exceeds maximum allowed %s", span.Truncate(time.Second), g.maxRange)
+	if span > maxRange {
+		return fmt.Errorf("query span %s exceeds maximum allowed %s", span.Truncate(time.Second), maxRange)
 	}
 	if checkPoints && step > 0 {
 		pointsFloat := math.Ceil(float64(span) / float64(step))
-		if pointsFloat > float64(g.maxPoints) {
-			return fmt.Errorf("query_range resolution exceeds maximum allowed %d points", g.maxPoints)
+		if pointsFloat > float64(maxPoints) {
+			return fmt.Errorf("query_range resolution exceeds maximum allowed %d points", maxPoints)
 		}
 	}
 	return nil
@@ -671,7 +992,7 @@ func parsePromDuration(v string) (time.Duration, error) {
 	return 0, fmt.Errorf("unsupported duration %q", v)
 }
 
-func (g *Gateway) acquireNamespaceSlot(ns string) bool {
+func (g *Gateway) acquireNamespaceSlot(key string, limit int) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if len(g.inFlgt) >= maxTrackedNamespaces {
@@ -681,18 +1002,18 @@ func (g *Gateway) acquireNamespaceSlot(ns string) bool {
 			}
 		}
 	}
-	if g.inFlgt[ns] >= g.maxConcurrentNS {
+	if g.inFlgt[key] >= limit {
 		return false
 	}
-	g.inFlgt[ns]++
+	g.inFlgt[key]++
 	return true
 }
 
-func (g *Gateway) releaseNamespaceSlot(ns string) {
+func (g *Gateway) releaseNamespaceSlot(key string) {
 	g.mu.Lock()
-	g.inFlgt[ns]--
-	if g.inFlgt[ns] <= 0 {
-		delete(g.inFlgt, ns)
+	g.inFlgt[key]--
+	if g.inFlgt[key] <= 0 {
+		delete(g.inFlgt, key)
 	}
 	g.mu.Unlock()
 }
