@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -115,12 +116,19 @@ type CardinalityMonitorConfig struct {
 	DefaultMaxActiveSeries int64  `json:"defaultMaxActiveSeries,omitempty"`
 }
 
+// NamespaceControllerConfig configures automatic MetricsTenant provisioning on labeled Namespaces.
+type NamespaceControllerConfig struct {
+	// ExcludedNamespaces lists additional namespaces skipped by NamespaceReconciler.
+	ExcludedNamespaces []string `json:"excludedNamespaces,omitempty"`
+}
+
 // Config is the root operator configuration stored in observability-config ConfigMap.
 type Config struct {
-	Gateway            GatewayConfig            `json:"gateway,omitzero"`
-	Grafana            GrafanaConfig            `json:"grafana,omitzero"`
-	Alerting           AlertingConfig           `json:"alerting,omitzero"`
-	CardinalityMonitor CardinalityMonitorConfig `json:"cardinalityMonitor,omitzero"`
+	Gateway             GatewayConfig             `json:"gateway,omitzero"`
+	Grafana             GrafanaConfig             `json:"grafana,omitzero"`
+	Alerting            AlertingConfig            `json:"alerting,omitzero"`
+	CardinalityMonitor  CardinalityMonitorConfig  `json:"cardinalityMonitor,omitzero"`
+	NamespaceController NamespaceControllerConfig `json:"namespaceController,omitzero"`
 
 	graceDuration       time.Duration
 	graceSet            bool
@@ -342,7 +350,16 @@ func validateCardinalityConfig(cfg *Config) error {
 	return nil
 }
 
-// Load fetches and parses the operator ConfigMap; a missing ConfigMap returns defaults.
+type cachedConfigEntry struct {
+	key             string
+	resourceVersion string
+	cfg             *Config
+}
+
+var globalConfigCache atomic.Pointer[cachedConfigEntry]
+
+// Load fetches and parses the operator ConfigMap using a lock-free ResourceVersion cache;
+// a missing ConfigMap returns defaults.
 func Load(ctx context.Context, c client.Client, namespace, name string) (*Config, error) {
 	if name == "" {
 		return Parse(nil)
@@ -355,7 +372,24 @@ func Load(ctx context.Context, c client.Client, namespace, name string) (*Config
 	if err != nil {
 		return nil, fmt.Errorf("get ConfigMap %s/%s: %w", namespace, name, err)
 	}
-	return Parse([]byte(cm.Data[DefaultConfigMapKey]))
+	cacheKey := namespace + "/" + name
+	if rv := cm.ResourceVersion; rv != "" {
+		if entry := globalConfigCache.Load(); entry != nil && entry.key == cacheKey && entry.resourceVersion == rv {
+			return entry.cfg, nil
+		}
+	}
+	cfg, parseErr := Parse([]byte(cm.Data[DefaultConfigMapKey]))
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	if cm.ResourceVersion != "" {
+		globalConfigCache.Store(&cachedConfigEntry{
+			key:             cacheKey,
+			resourceVersion: cm.ResourceVersion,
+			cfg:             cfg,
+		})
+	}
+	return cfg, nil
 }
 
 func validateOptionalHTTPURL(field, raw string) error {

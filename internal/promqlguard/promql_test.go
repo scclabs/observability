@@ -68,3 +68,13 @@ func TestEnforceNamespaces(t *testing.T) {
 		}
 	})
 }
+
+func FuzzEnforceTenant(f *testing.F) {
+	f.Add(`up`)
+	f.Add(`sum(rate(http_requests_total{pod="a"}[5m]))`)
+	f.Add(`up{namespace="kube-system"}`)
+	f.Add(`with (x = up) x + down`)
+	f.Fuzz(func(t *testing.T, expr string) {
+		_, _ = EnforceTenant(expr, "team-a")
+	})
+}

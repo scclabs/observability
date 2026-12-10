@@ -31,14 +31,3 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $port := .Values.gateway.service.port | default 80 | int -}}
 {{- printf "http://%s.%s.svc:%d" (include "observability.gatewayName" .) .Release.Namespace $port -}}
 {{- end -}}
-
-{{- define "observability.kubeportURL" -}}
-{{- if .Values.gateway.auth.kubeport.url -}}
-{{- .Values.gateway.auth.kubeport.url -}}
-{{- else if and .Values.global .Values.global.kubeport .Values.global.kubeport.apiserverURL -}}
-{{- .Values.global.kubeport.apiserverURL -}}
-{{- else if .Values.gateway.auth.kubeport.autoDiscoverSameRelease -}}
-{{- $apiName := printf "%s-kp-apiserver" .Release.Name | trunc 63 | trimSuffix "-" -}}
-{{- printf "http://%s.%s.svc:80" $apiName .Release.Namespace -}}
-{{- end -}}
-{{- end -}}

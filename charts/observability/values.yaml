@@ -76,13 +76,13 @@ gateway:
   auth:
     crdCredentials: true
     k8sTokenReview: false
-    kubeport:
-      # Optional kp-apiserver base URL; when empty and autoDiscoverSameRelease=true, points to <release>-kp-apiserver.
-      url: ""
-      autoDiscoverSameRelease: false
+    cacheTTL: "30s"
+    jwt:
+      # Optional standard Ed25519 (EdDSA) JWKS URL (e.g. https://idp.example.com/.well-known/jwks.json)
+      jwksURL: ""
       expectedAudience: "metrics"
       requiredScope: "metrics:read"
-      cacheTTL: "30s"
+      namespaceClaim: "namespace"
   service:
     type: ClusterIP
     port: 80
@@ -167,3 +167,8 @@ networkPolicy:
   enabled: false
   allowedIngressNamespaces: []
   monitoringNamespaces: []
+
+# Standard Kubernetes aggregated RBAC roles for tenant namespaces
+memberRoles:
+  extraAdminLabels: {}
+  extraViewLabels: {}

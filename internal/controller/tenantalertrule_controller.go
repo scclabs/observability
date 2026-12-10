@@ -34,10 +34,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	obs "github.com/scclabs/observability/api/v1alpha1"
@@ -380,9 +383,45 @@ func (r *TenantAlertRuleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return reqs
 	})
 
+	enqueueAllRules := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+		list := &obs.TenantAlertRuleList{}
+		if err := mgr.GetClient().List(ctx, list); err != nil {
+			return nil
+		}
+		reqs := make([]reconcile.Request, 0, len(list.Items))
+		for i := range list.Items {
+			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{
+				Namespace: list.Items[i].Namespace,
+				Name:      list.Items[i].Name,
+			}})
+		}
+		return reqs
+	})
+
+	isConfigCM := func(o client.Object) bool {
+		return o.GetNamespace() == r.ConfigNamespace && o.GetName() == r.ConfigName
+	}
+	cfgPred := predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return isConfigCM(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isConfigCM(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return isConfigCM(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if !isConfigCM(e.ObjectNew) {
+				return false
+			}
+			oldCM, ok1 := e.ObjectOld.(*corev1.ConfigMap)
+			newCM, ok2 := e.ObjectNew.(*corev1.ConfigMap)
+			if !ok1 || !ok2 {
+				return true
+			}
+			return oldCM.Data[config.DefaultConfigMapKey] != newCM.Data[config.DefaultConfigMapKey]
+		},
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&obs.TenantAlertRule{}).
 		Watches(&obs.MetricsTenant{}, enqueueNSRules).
+		Watches(&corev1.ConfigMap{}, enqueueAllRules, builder.WithPredicates(cfgPred)).
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: defaultMaxConcurrentRec}).
 		Named("tenantalertrule").
 		Complete(r)

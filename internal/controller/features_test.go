@@ -364,3 +364,53 @@ func TestCardinalityMonitorPollOnce(t *testing.T) {
 		t.Fatalf("expected team-b CardinalityWarning=False, got %+v", condB)
 	}
 }
+
+func TestKeyedHashIndependentGraceAndTerminatingNamespace(t *testing.T) {
+	now := time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)
+	prev := []obs.CredentialHashEntry{
+		{KeyID: keyIDPrimary, Hash: "sha256:old_primary"},
+		{KeyID: "extra:ci", Hash: "sha256:old_ci"},
+	}
+
+	// Rotating primary preserves old_primary with grace period and does not touch extra:ci.
+	pHashes, pExp := computeKeyedHashes(prev, keyIDPrimary, "sha256:new_primary", nil, true, now, 5*time.Minute)
+	if len(pHashes) != 2 || pExp.IsZero() {
+		t.Fatalf("expected 2 primary hashes with grace expiry, got %+v exp=%v", pHashes, pExp)
+	}
+
+	// Extra credential keeps its own active hash independently.
+	eHashes, _ := computeKeyedHashes(prev, "extra:ci", "sha256:old_ci", nil, false, now, 5*time.Minute)
+	if len(eHashes) != 1 || eHashes[0].Hash != "sha256:old_ci" || eHashes[0].ExpiresAt != nil {
+		t.Fatalf("expected extra:ci active hash untouched, got %+v", eHashes)
+	}
+
+	// Terminating namespace must be skipped cleanly without creating Secrets.
+	s := newTestScheme(t)
+	delTime := metav1.NewTime(now)
+	termNS := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{Name: "dying-ns", DeletionTimestamp: &delTime, Finalizers: []string{"kubernetes"}},
+	}
+	mt := &obs.MetricsTenant{
+		ObjectMeta: metav1.ObjectMeta{Name: SingletonName, Namespace: "dying-ns", Finalizers: []string{FinalizerName}},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(termNS, mt).WithStatusSubresource(mt).Build()
+	r := &MetricsTenantReconciler{Client: cl, APIReader: cl, Scheme: s, ConfigNamespace: "observability-system"}
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "dying-ns", Name: SingletonName}}); err != nil {
+		t.Fatalf("Reconcile on terminating namespace returned error: %v", err)
+	}
+	sec := &corev1.Secret{}
+	if err := cl.Get(t.Context(), types.NamespacedName{Namespace: "dying-ns", Name: CredentialsSecretName}, sec); err == nil {
+		t.Fatal("expected no Secret to be created in terminating namespace")
+	}
+
+	// MetricsView auto-creates MasterHMACSecretName even when no MetricsTenant exists (BUG-1).
+	cfgCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "observability-config", Namespace: "observability-system"},
+		Data:       map[string]string{"config.yaml": "gateway:\n  externalURL: https://metrics.example.com\n"},
+	}
+	cl2 := fake.NewClientBuilder().WithScheme(s).WithObjects(cfgCM).Build()
+	tok, err := deriveScopedGrafanaToken(t.Context(), cl2, cl2, "observability-system", "grafana-view", "v1", "uid-1")
+	if err != nil || !strings.HasPrefix(tok, gateway.GrafanaTokenPrefix) {
+		t.Fatalf("deriveScopedGrafanaToken failed: tok=%q err=%v", tok, err)
+	}
+}

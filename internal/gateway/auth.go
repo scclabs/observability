@@ -16,8 +16,8 @@ limitations under the License.
 
 // Package gateway implements the stateless, namespace-isolated VictoriaMetrics
 // tenant query gateway. It remains pure Go standard library so it can be tested
-// without Kubernetes clients; K8s MetricsTenant watch and TokenReview adapters
-// live in subpackage k8sstore.
+// without Kubernetes clients; K8s MetricsTenant/MetricsView watch and TokenReview
+// adapters live in subpackage k8sstore.
 package gateway
 
 import (
@@ -46,6 +46,7 @@ const (
 	ViewTokenPrefix    = "obs_v_"
 	sha256Prefix       = "sha256:"
 	defaultAudience    = "metrics"
+	defaultNSClaim     = "namespace"
 
 	defaultJWKSRefreshInterval = 5 * time.Minute
 	minJWKSRefreshGap          = 10 * time.Second
@@ -59,11 +60,11 @@ const (
 
 const (
 	cacheKindTR uint8 = iota + 1
-	cacheKindKP
 )
 
 // HashEntry represents one SHA-256 credential digest with optional rotation expiry.
 type HashEntry struct {
+	KeyID     string
 	Hash      string
 	ExpiresAt time.Time
 	// Digest optionally caches the pre-decoded 32-byte SHA-256 digest to avoid per-request hex work.
@@ -148,15 +149,17 @@ type AuthConfig struct {
 	ViewStore ViewStore
 	// Reviewer optionally validates in-cluster Kubernetes ServiceAccount tokens.
 	Reviewer TokenReviewer
-	// KubeportURL optionally enables kp-apiserver /v1/auth/verify and Ed25519 STS JWKS.
-	KubeportURL string
-	// ExpectedAudience is the required aud claim for KubePort STS JWTs (default "metrics").
+	// JWKSURL optionally enables standard Ed25519 (EdDSA) JWKS JWT verification.
+	JWKSURL string
+	// ExpectedAudience is the required aud claim for EdDSA JWTs (default "metrics").
 	ExpectedAudience string
-	// RequiredScope is the required scope for KubePort STS JWTs and kp_* API keys (default "metrics:read").
+	// RequiredScope is the required scope for EdDSA JWTs (default "metrics:read").
 	RequiredScope string
-	// CacheTTL bounds positive cache lifetime for /v1/auth/verify and TokenReview (default 30s).
+	// NamespaceClaim names the JWT claim carrying the authorized namespace (default "namespace").
+	NamespaceClaim string
+	// CacheTTL bounds positive cache lifetime for TokenReview responses (default 30s).
 	CacheTTL time.Duration
-	// HTTPClient optionally overrides the HTTP client used to call kp-apiserver.
+	// HTTPClient optionally overrides the HTTP client used to fetch JWKS.
 	HTTPClient *http.Client
 	// Metrics optionally records auth cache hit/miss counters.
 	Metrics *Metrics
@@ -168,7 +171,7 @@ type AuthConfig struct {
 type Identity struct {
 	User      string
 	Namespace string
-	Kind      string // "crd-user", "crd-grafana", "k8s-sa", "sts-jwt", or "credential"
+	Kind      string // "crd-user", "crd-grafana", "view-user", "view-grafana", "k8s-sa", or "jwt"
 }
 
 // AuthError distinguishes 401 Unauthenticated, 403 Forbidden, and 404 NotFound.
@@ -199,18 +202,19 @@ type cachedAuth struct {
 	expiresAt time.Time
 }
 
-// Authenticator verifies CRD-native tokens, K8s ServiceAccount tokens, and optional KubePort tokens.
+// Authenticator verifies CRD-native tokens, K8s ServiceAccount tokens, and optional EdDSA JWKS JWTs.
 type Authenticator struct {
-	store         TenantStore
-	viewStore     ViewStore
-	reviewer      TokenReviewer
-	kubeportURL   string
-	expectedAud   string
-	requiredScope string
-	cacheTTL      time.Duration
-	client        *http.Client
-	metrics       *Metrics
-	now           func() time.Time
+	store          TenantStore
+	viewStore      ViewStore
+	reviewer       TokenReviewer
+	jwksURL        string
+	expectedAud    string
+	requiredScope  string
+	namespaceClaim string
+	cacheTTL       time.Duration
+	client         *http.Client
+	metrics        *Metrics
+	now            func() time.Time
 
 	jwksMu          sync.RWMutex
 	jwksKeys        map[string]ed25519.PublicKey
@@ -227,15 +231,15 @@ type Authenticator struct {
 
 // NewAuthenticator builds a multi-source Authenticator; at least one auth backend must be enabled.
 func NewAuthenticator(cfg AuthConfig) (*Authenticator, error) {
-	kpBase := strings.TrimRight(strings.TrimSpace(cfg.KubeportURL), "/")
-	if kpBase != "" {
-		u, err := url.Parse(kpBase)
+	jwksURL := strings.TrimSpace(cfg.JWKSURL)
+	if jwksURL != "" {
+		u, err := url.Parse(jwksURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return nil, fmt.Errorf("gateway: invalid KubeportURL %q", kpBase)
+			return nil, fmt.Errorf("gateway: invalid JWKSURL %q", jwksURL)
 		}
 	}
-	if cfg.Store == nil && cfg.Reviewer == nil && kpBase == "" {
-		return nil, errors.New("gateway: at least one auth source (Store, Reviewer, or KubeportURL) must be configured")
+	if cfg.Store == nil && cfg.Reviewer == nil && jwksURL == "" {
+		return nil, errors.New("gateway: at least one auth source (Store, Reviewer, or JWKSURL) must be configured")
 	}
 	aud := strings.TrimSpace(cfg.ExpectedAudience)
 	if aud == "" {
@@ -244,6 +248,10 @@ func NewAuthenticator(cfg AuthConfig) (*Authenticator, error) {
 	scope := strings.TrimSpace(cfg.RequiredScope)
 	if scope == "" {
 		scope = "metrics:read"
+	}
+	nsClaim := strings.TrimSpace(cfg.NamespaceClaim)
+	if nsClaim == "" {
+		nsClaim = defaultNSClaim
 	}
 	ttl := cfg.CacheTTL
 	if ttl <= 0 {
@@ -265,19 +273,20 @@ func NewAuthenticator(cfg AuthConfig) (*Authenticator, error) {
 		nowFn = time.Now
 	}
 	return &Authenticator{
-		store:         cfg.Store,
-		viewStore:     cfg.ViewStore,
-		reviewer:      cfg.Reviewer,
-		kubeportURL:   kpBase,
-		expectedAud:   aud,
-		requiredScope: scope,
-		cacheTTL:      ttl,
-		client:        cl,
-		metrics:       cfg.Metrics,
-		now:           nowFn,
-		jwksKeys:      map[string]ed25519.PublicKey{},
-		cacheMap:      make(map[authCacheKey]*list.Element, 128),
-		cacheLRU:      list.New(),
+		store:          cfg.Store,
+		viewStore:      cfg.ViewStore,
+		reviewer:       cfg.Reviewer,
+		jwksURL:        jwksURL,
+		expectedAud:    aud,
+		requiredScope:  scope,
+		namespaceClaim: nsClaim,
+		cacheTTL:       ttl,
+		client:         cl,
+		metrics:        cfg.Metrics,
+		now:            nowFn,
+		jwksKeys:       map[string]ed25519.PublicKey{},
+		cacheMap:       make(map[authCacheKey]*list.Element, 128),
+		cacheLRU:       list.New(),
 	}, nil
 }
 
@@ -333,7 +342,7 @@ func (a *Authenticator) AuthenticateView(_ context.Context, cred ExtractedCreden
 
 	if strings.HasPrefix(token, GrafanaTokenPrefix) {
 		if matchDigestOrHash(sum, rec.GrafanaCredentialDigest, rec.HasGrafanaDigest, rec.GrafanaCredentialHash) {
-			return Identity{User: "grafana@view:" + viewName, Namespace: viewName, Kind: "view-grafana"}, rec, nil
+			return Identity{User: "grafana@view:" + viewName, Namespace: viewName, Kind: authKindViewGrafana}, rec, nil
 		}
 		return Identity{}, ViewRecord{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid managed Grafana view credential"}
 	}
@@ -353,7 +362,7 @@ func (a *Authenticator) AuthenticateView(_ context.Context, cred ExtractedCreden
 	if !matched {
 		return Identity{}, ViewRecord{}, &AuthError{Status: http.StatusUnauthorized, Message: msgInvalidOrExpiredCred}
 	}
-	return Identity{User: "view:" + viewName, Namespace: viewName, Kind: "view-user"}, rec, nil
+	return Identity{User: "view:" + viewName, Namespace: viewName, Kind: authKindViewUser}, rec, nil
 }
 
 // Authenticate validates cred for the requested namespace pathNS.
@@ -373,17 +382,9 @@ func (a *Authenticator) Authenticate(ctx context.Context, cred ExtractedCredenti
 	switch {
 	case strings.HasPrefix(token, UserTokenPrefix), strings.HasPrefix(token, GrafanaTokenPrefix):
 		return a.verifyCRDToken(token, pathNS)
-	case strings.HasPrefix(token, "kp_"):
-		if a.kubeportURL == "" {
-			return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "KubePort API key authentication is not enabled"}
-		}
-		return a.verifyKubeportCredential(ctx, token, pathNS)
 	case strings.Count(token, ".") == 2:
 		return a.verifyJWT(ctx, token, pathNS)
 	default:
-		if a.kubeportURL != "" {
-			return a.verifyKubeportCredential(ctx, token, pathNS)
-		}
 		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "unrecognized credential format"}
 	}
 }
@@ -405,7 +406,7 @@ func (a *Authenticator) verifyCRDToken(token, pathNS string) (Identity, error) {
 
 	if strings.HasPrefix(token, GrafanaTokenPrefix) {
 		if matchDigestOrHash(sum, rec.GrafanaCredentialDigest, rec.HasGrafanaDigest, rec.GrafanaCredentialHash) {
-			return Identity{User: "grafana@" + pathNS, Namespace: pathNS, Kind: "crd-grafana"}, nil
+			return Identity{User: "grafana@" + pathNS, Namespace: pathNS, Kind: authKindCRDGrafana}, nil
 		}
 		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid managed Grafana credential"}
 	}
@@ -423,18 +424,14 @@ func (a *Authenticator) verifyCRDToken(token, pathNS string) (Identity, error) {
 	if !matched {
 		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: msgInvalidOrExpiredCred}
 	}
-	return Identity{User: "tenant@" + pathNS, Namespace: pathNS, Kind: "crd-user"}, nil
+	return Identity{User: "tenant:" + pathNS, Namespace: pathNS, Kind: authKindCRDUser}, nil
 }
 
-func matchDigestOrHash(got [32]byte, wantDigest [32]byte, hasDigest bool, wantHash string) bool {
-	if hasDigest {
-		return subtle.ConstantTimeCompare(got[:], wantDigest[:]) == 1
+func matchDigestOrHash(got [32]byte, cached [32]byte, hasCached bool, rawHash string) bool {
+	if hasCached {
+		return subtle.ConstantTimeCompare(got[:], cached[:]) == 1
 	}
-	if wantHash == "" {
-		return false
-	}
-	parsed, ok := ParseHashDigest(wantHash)
-	if ok {
+	if parsed, ok := ParseHashDigest(rawHash); ok {
 		return subtle.ConstantTimeCompare(got[:], parsed[:]) == 1
 	}
 	return false
@@ -445,241 +442,163 @@ func (a *Authenticator) verifyJWT(ctx context.Context, token, pathNS string) (Id
 	if len(parts) != 3 {
 		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "malformed JWT"}
 	}
-	hdrRaw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid JWT header"}
+		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "malformed JWT header"}
 	}
 	var hdr struct {
 		Alg string `json:"alg"`
 		Kid string `json:"kid"`
 	}
-	if err := json.Unmarshal(hdrRaw, &hdr); err != nil {
+	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
 		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid JWT header JSON"}
 	}
-	if hdr.Alg == "" || strings.EqualFold(hdr.Alg, "none") {
-		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "unsigned JWT alg is forbidden"}
-	}
 
-	if hdr.Alg == "EdDSA" && a.kubeportURL != "" {
-		return a.verifyKubeportSTS(ctx, parts, hdr.Kid, pathNS)
+	if hdr.Alg == "EdDSA" && a.jwksURL != "" {
+		return a.verifyEdDSAJWT(ctx, parts, hdr.Kid, pathNS)
 	}
 	if a.reviewer != nil {
-		return a.verifyServiceAccountJWT(ctx, token, pathNS)
+		return a.verifyK8sTokenReview(ctx, token, pathNS)
 	}
-	return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: fmt.Sprintf("unsupported JWT alg %q", hdr.Alg)}
+	return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "JWT authentication method is not enabled"}
 }
 
-func (a *Authenticator) verifyServiceAccountJWT(ctx context.Context, token, pathNS string) (Identity, error) {
-	cacheKey := authCacheKey{kind: cacheKindTR, digest: sha256.Sum256([]byte(token))}
-	now := a.now()
-
-	if entry, ok := a.loadCache(cacheKey, now); ok {
-		if entry.err != nil {
-			return Identity{}, entry.err
+func (a *Authenticator) verifyK8sTokenReview(ctx context.Context, token, pathNS string) (Identity, error) {
+	if a.store != nil {
+		if rec, ok := a.store.LookupTenant(pathNS); ok && rec.Suspended {
+			return Identity{}, &AuthError{Status: http.StatusForbidden, Message: fmt.Sprintf("metrics access for namespace %q is suspended", pathNS)}
 		}
-		if entry.id.Namespace != pathNS {
-			return Identity{}, &AuthError{
-				Status:  http.StatusForbidden,
-				Message: fmt.Sprintf("ServiceAccount namespace %q does not match %q", entry.id.Namespace, pathNS),
-			}
-		}
-		return entry.id, nil
 	}
 
-	id, err := a.authSF.Do(cacheKey, func() (Identity, error) {
-		nowInner := a.now()
-		if entry, ok := a.loadCache(cacheKey, nowInner); ok {
-			if entry.err != nil {
-				return Identity{}, entry.err
+	key := authCacheKey{kind: cacheKindTR, digest: sha256.Sum256([]byte(token)), ns: pathNS}
+	now := a.now()
+	if cached, hit := a.loadCache(key, now); hit {
+		if cached.err != nil {
+			return Identity{}, cached.err
+		}
+		return cached.id, nil
+	}
+
+	return a.authSF.Do(key, func() (Identity, error) {
+		now := a.now()
+		if cached, hit := a.loadCache(key, now); hit {
+			if cached.err != nil {
+				return Identity{}, cached.err
 			}
-			return entry.id, nil
+			return cached.id, nil
 		}
 
 		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), authRPCTimeout)
 		defer cancel()
-		saNS, saName, revErr := a.reviewer.ReviewServiceAccount(rpcCtx, token)
-		if revErr != nil {
-			if ae, ok := errors.AsType[*AuthError](revErr); ok {
-				a.storeCache(cacheKey, &cachedAuth{err: ae, expiresAt: nowInner.Add(min(negativeCacheTTL, a.cacheTTL))})
+		saNS, saName, err := a.reviewer.ReviewServiceAccount(rpcCtx, token)
+		if err != nil {
+			if ae, ok := errors.AsType[*AuthError](err); ok {
+				a.storeCache(key, &cachedAuth{err: ae, expiresAt: now.Add(negativeCacheTTL)})
 				return Identity{}, ae
 			}
-			return Identity{}, fmt.Errorf("gateway: TokenReview failed: %w", revErr)
+			return Identity{}, err
 		}
 		if saNS == "" {
-			denied := &AuthError{Status: http.StatusUnauthorized, Message: "invalid or expired ServiceAccount token"}
-			a.storeCache(cacheKey, &cachedAuth{err: denied, expiresAt: nowInner.Add(min(negativeCacheTTL, a.cacheTTL))})
-			return Identity{}, denied
+			ae := &AuthError{Status: http.StatusUnauthorized, Message: "invalid Kubernetes ServiceAccount token"}
+			a.storeCache(key, &cachedAuth{err: ae, expiresAt: now.Add(negativeCacheTTL)})
+			return Identity{}, ae
 		}
-		resolved := Identity{
+		if saNS != pathNS {
+			ae := &AuthError{Status: http.StatusForbidden, Message: fmt.Sprintf("ServiceAccount namespace %q cannot query namespace %q", saNS, pathNS)}
+			a.storeCache(key, &cachedAuth{err: ae, expiresAt: now.Add(negativeCacheTTL)})
+			return Identity{}, ae
+		}
+		id := Identity{
 			User:      "system:serviceaccount:" + saNS + ":" + saName,
 			Namespace: saNS,
-			Kind:      "k8s-sa",
+			Kind:      authKindK8sSA,
 		}
-		a.storeCache(cacheKey, &cachedAuth{id: resolved, expiresAt: nowInner.Add(a.cacheTTL)})
-		return resolved, nil
+		a.storeCache(key, &cachedAuth{id: id, expiresAt: now.Add(a.cacheTTL)})
+		return id, nil
 	})
+}
+
+func (a *Authenticator) verifyEdDSAJWT(ctx context.Context, parts []string, kid, pathNS string) (Identity, error) {
+	if a.store != nil {
+		if rec, ok := a.store.LookupTenant(pathNS); ok && rec.Suspended {
+			return Identity{}, &AuthError{Status: http.StatusForbidden, Message: fmt.Sprintf("metrics access for namespace %q is suspended", pathNS)}
+		}
+	}
+
+	pub, err := a.lookupJWKSKey(ctx, kid)
 	if err != nil {
 		return Identity{}, err
 	}
-	if id.Namespace != pathNS {
-		return Identity{}, &AuthError{
-			Status:  http.StatusForbidden,
-			Message: fmt.Sprintf("ServiceAccount namespace %q does not match %q", id.Namespace, pathNS),
-		}
-	}
-	return id, nil
-}
-
-type jwtAudience []string
-
-func (a *jwtAudience) UnmarshalJSON(data []byte) error {
-	var single string
-	if err := json.Unmarshal(data, &single); err == nil {
-		if single != "" {
-			*a = []string{single}
-		}
-		return nil
-	}
-	var audList []string
-	if err := json.Unmarshal(data, &audList); err != nil {
-		return err
-	}
-	*a = audList
-	return nil
-}
-
-func (a *Authenticator) verifyKubeportSTS(ctx context.Context, parts []string, kid, pathNS string) (Identity, error) {
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid STS JWT signature encoding"}
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid JWT signature encoding"}
 	}
-	pub, err := a.lookupEd25519Key(ctx, kid)
-	if err != nil {
-		if ae, ok := errors.AsType[*AuthError](err); ok {
-			return Identity{}, ae
-		}
-		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "STS signing key unavailable"}
-	}
-	if !ed25519.Verify(pub, []byte(parts[0]+"."+parts[1]), sig) {
-		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid STS JWT signature"}
+	signingInput := parts[0] + "." + parts[1]
+	if !ed25519.Verify(pub, []byte(signingInput), sig) {
+		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid JWT signature"}
 	}
 
-	payRaw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid STS JWT payload"}
+		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid JWT payload encoding"}
 	}
-	var claims struct {
-		Subject   string      `json:"sub"`
-		Audience  jwtAudience `json:"aud"`
-		ExpiresAt int64       `json:"exp"`
-		NotBefore int64       `json:"nbf"`
-		Namespace string      `json:"namespace"`
-		Workspace string      `json:"workspace"`
-		Scope     string      `json:"scope"`
+	var claims map[string]any
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid JWT payload JSON"}
 	}
-	if err := json.Unmarshal(payRaw, &claims); err != nil {
-		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "invalid STS JWT claims JSON"}
+
+	nowSec := a.now().Unix()
+	exp, _ := claimInt64(claims["exp"])
+	if exp <= 0 || nowSec >= exp+jwtClockSkewSeconds {
+		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "JWT has expired"}
 	}
-	nowUnix := a.now().UTC().Unix()
-	if claims.ExpiresAt == 0 || nowUnix >= claims.ExpiresAt+jwtClockSkewSeconds {
-		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "STS JWT expired"}
+	if nbf, ok := claimInt64(claims["nbf"]); ok && nbf > 0 && nowSec+jwtClockSkewSeconds < nbf {
+		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "JWT is not valid yet"}
 	}
-	if claims.NotBefore > 0 && nowUnix+jwtClockSkewSeconds < claims.NotBefore {
-		return Identity{}, &AuthError{Status: http.StatusUnauthorized, Message: "STS JWT not yet valid"}
+	if !claimMatchesAudience(claims["aud"], a.expectedAud) {
+		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "JWT audience mismatch"}
 	}
-	if a.expectedAud != "" && !slices.Contains(claims.Audience, a.expectedAud) {
-		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: fmt.Sprintf("STS JWT audience does not match %q", a.expectedAud)}
+	scopeStr, _ := claims["scope"].(string)
+	if a.requiredScope != "" && !hasScope(scopeStr, a.requiredScope) {
+		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "JWT missing required scope " + a.requiredScope}
 	}
-	if a.requiredScope != "" && !scopeAllows(claims.Scope, a.requiredScope) {
-		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: fmt.Sprintf("STS JWT scope %q does not allow %q", claims.Scope, a.requiredScope)}
+	ns, _ := claims[a.namespaceClaim].(string)
+	ns = strings.TrimSpace(ns)
+	if ns == "" || ns != pathNS {
+		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "JWT namespace does not match requested namespace"}
 	}
-	ns := strings.TrimSpace(claims.Namespace)
-	ws := strings.TrimSpace(claims.Workspace)
-	if ns != "" && ws != "" && ns != ws {
-		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "STS JWT has conflicting namespace and workspace claims"}
-	}
-	if ns == "" {
-		ns = ws
-	}
-	if ns == "" {
-		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "STS JWT has no namespace claim"}
-	}
-	if ns != pathNS {
-		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: fmt.Sprintf("STS JWT namespace %q does not match %q", ns, pathNS)}
-	}
-	return Identity{User: claims.Subject, Namespace: ns, Kind: "sts-jwt"}, nil
+	sub, _ := claims["sub"].(string)
+	return Identity{
+		User:      strings.TrimSpace(sub),
+		Namespace: ns,
+		Kind:      authKindJWT,
+	}, nil
 }
 
-func (a *Authenticator) verifyKubeportCredential(ctx context.Context, token, pathNS string) (Identity, error) {
-	cacheKey := authCacheKey{kind: cacheKindKP, digest: sha256.Sum256([]byte(token)), ns: pathNS}
-	now := a.now()
-
-	if entry, ok := a.loadCache(cacheKey, now); ok {
-		if entry.err != nil {
-			return Identity{}, entry.err
-		}
-		return entry.id, nil
+func claimInt64(v any) (int64, bool) {
+	f, ok := v.(float64)
+	if !ok {
+		return 0, false
 	}
+	return int64(f), true
+}
 
-	return a.authSF.Do(cacheKey, func() (Identity, error) {
-		nowInner := a.now()
-		if entry, ok := a.loadCache(cacheKey, nowInner); ok {
-			if entry.err != nil {
-				return Identity{}, entry.err
+func claimMatchesAudience(aud any, want string) bool {
+	switch v := aud.(type) {
+	case string:
+		return v == want
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && s == want {
+				return true
 			}
-			return entry.id, nil
 		}
+	}
+	return false
+}
 
-		q := url.Values{}
-		q.Set("namespace", pathNS)
-		q.Set("scope", a.requiredScope)
-		q.Set("require_namespace", "true")
-		verifyURL := a.kubeportURL + "/v1/auth/verify?" + q.Encode()
-
-		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), authRPCTimeout)
-		defer cancel()
-		req, err := http.NewRequestWithContext(rpcCtx, http.MethodGet, verifyURL, http.NoBody)
-		if err != nil {
-			return Identity{}, err
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		resp, err := a.client.Do(req)
-		if err != nil {
-			return Identity{}, fmt.Errorf("gateway: auth verify request failed: %w", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
-
-		var denied *AuthError
-		switch resp.StatusCode {
-		case http.StatusUnauthorized:
-			denied = &AuthError{Status: http.StatusUnauthorized, Message: msgInvalidOrExpiredCred}
-		case http.StatusForbidden:
-			denied = &AuthError{Status: http.StatusForbidden, Message: "credential forbidden for namespace or scope"}
-		case http.StatusNotFound:
-			denied = &AuthError{Status: http.StatusNotFound, Message: fmt.Sprintf("namespace %q not found", pathNS)}
-		}
-		if denied != nil {
-			a.storeCache(cacheKey, &cachedAuth{err: denied, expiresAt: nowInner.Add(min(negativeCacheTTL, a.cacheTTL))})
-			return Identity{}, denied
-		}
-		if resp.StatusCode != http.StatusOK {
-			return Identity{}, fmt.Errorf("gateway: auth verify returned HTTP %d", resp.StatusCode)
-		}
-
-		verifiedNS := strings.TrimSpace(resp.Header.Get("X-Kubeport-Namespace"))
-		if verifiedNS == "" || verifiedNS != pathNS {
-			return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "verified namespace mismatch"}
-		}
-		id := Identity{
-			User:      strings.TrimSpace(resp.Header.Get("X-Kubeport-User")),
-			Namespace: verifiedNS,
-			Kind:      "credential",
-		}
-
-		a.storeCache(cacheKey, &cachedAuth{id: id, expiresAt: nowInner.Add(a.cacheTTL)})
-		return id, nil
-	})
+func hasScope(scopeStr, want string) bool {
+	return slices.Contains(strings.Fields(scopeStr), want)
 }
 
 func (a *Authenticator) loadCache(key authCacheKey, now time.Time) (cachedAuth, bool) {
@@ -712,23 +631,25 @@ func (a *Authenticator) storeCache(key authCacheKey, entry *cachedAuth) {
 		return
 	}
 	if a.cacheLRU.Len() >= maxAuthCacheEntries {
-		if tail := a.cacheLRU.Back(); tail != nil {
-			old := tail.Value.(*cachedAuth)
-			a.cacheLRU.Remove(tail)
+		back := a.cacheLRU.Back()
+		if back != nil {
+			old := back.Value.(*cachedAuth)
 			delete(a.cacheMap, old.key)
+			a.cacheLRU.Remove(back)
 		}
 	}
 	a.cacheMap[key] = a.cacheLRU.PushFront(entry)
 }
 
-func (a *Authenticator) lookupEd25519Key(ctx context.Context, kid string) (ed25519.PublicKey, error) {
+func (a *Authenticator) lookupJWKSKey(ctx context.Context, kid string) (ed25519.PublicKey, error) {
 	now := a.now()
 	a.jwksMu.RLock()
 	pub, ok, ambiguous := selectJWKSKey(a.jwksKeys, kid)
 	fresh := !a.jwksFetchedAt.IsZero() && now.Sub(a.jwksFetchedAt) < defaultJWKSRefreshInterval
 	a.jwksMu.RUnlock()
+
 	if ambiguous {
-		return nil, &AuthError{Status: http.StatusUnauthorized, Message: "STS JWT missing kid"}
+		return nil, &AuthError{Status: http.StatusUnauthorized, Message: "JWT missing kid"}
 	}
 	if ok && fresh {
 		return pub, nil
@@ -745,7 +666,7 @@ func (a *Authenticator) lookupEd25519Key(ctx context.Context, kid string) (ed255
 	defer a.jwksMu.RUnlock()
 	pub, ok, ambiguous = selectJWKSKey(a.jwksKeys, kid)
 	if ambiguous {
-		return nil, &AuthError{Status: http.StatusUnauthorized, Message: "STS JWT missing kid"}
+		return nil, &AuthError{Status: http.StatusUnauthorized, Message: "JWT missing kid"}
 	}
 	if ok {
 		return pub, nil
@@ -788,7 +709,7 @@ func (a *Authenticator) refreshJWKS(ctx context.Context, haveKey bool) error {
 
 		rpcCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), authRPCTimeout)
 		defer cancel()
-		req, err := http.NewRequestWithContext(rpcCtx, http.MethodGet, a.kubeportURL+"/.well-known/jwks.json", http.NoBody)
+		req, err := http.NewRequestWithContext(rpcCtx, http.MethodGet, a.jwksURL, http.NoBody)
 		if err != nil {
 			return nil, err
 		}
@@ -813,11 +734,11 @@ func (a *Authenticator) refreshJWKS(ctx context.Context, haveKey bool) error {
 			} `json:"keys"`
 		}
 		if err := json.Unmarshal(body, &doc); err != nil {
-			return nil, fmt.Errorf("parse JWKS: %w", err)
+			return nil, fmt.Errorf("decode JWKS: %w", err)
 		}
 		parsed := make(map[string]ed25519.PublicKey, len(doc.Keys))
 		for _, k := range doc.Keys {
-			if k.Kty != "OKP" || k.Crv != "Ed25519" || k.X == "" {
+			if k.Kty != "OKP" || k.Crv != "Ed25519" || k.Kid == "" || k.X == "" {
 				continue
 			}
 			raw, decErr := base64.RawURLEncoding.DecodeString(k.X)
@@ -826,9 +747,6 @@ func (a *Authenticator) refreshJWKS(ctx context.Context, haveKey bool) error {
 			}
 			parsed[k.Kid] = ed25519.PublicKey(raw)
 		}
-		if len(parsed) == 0 {
-			return nil, errors.New("JWKS contains no valid Ed25519 keys")
-		}
 		a.jwksMu.Lock()
 		a.jwksKeys = parsed
 		a.jwksFetchedAt = a.now()
@@ -836,25 +754,4 @@ func (a *Authenticator) refreshJWKS(ctx context.Context, haveKey bool) error {
 		return parsed, nil
 	})
 	return err
-}
-
-func scopeAllows(granted, required string) bool {
-	required = strings.TrimSpace(required)
-	if required == "" {
-		return true
-	}
-	for field := range strings.FieldsFuncSeq(granted, func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\t'
-	}) {
-		pat := strings.TrimSpace(field)
-		switch {
-		case pat == "":
-			continue
-		case pat == "*", pat == required:
-			return true
-		case strings.HasSuffix(pat, "*") && strings.HasPrefix(required, strings.TrimSuffix(pat, "*")):
-			return true
-		}
-	}
-	return false
 }

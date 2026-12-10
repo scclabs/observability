@@ -157,6 +157,7 @@ type Gateway struct {
 	auth               *Authenticator
 	metrics            *Metrics
 	rateLimiter        *rateLimiter
+	concLimiter        *concurrencyLimiter
 	maxRange           time.Duration
 	maxPoints          int
 	maxConcurrentNS    int
@@ -170,9 +171,6 @@ type Gateway struct {
 	tracesProxy        *httputil.ReverseProxy
 	log                *slog.Logger
 	now                func() time.Time
-
-	mu     sync.Mutex
-	inFlgt map[string]int
 }
 
 // New constructs a VictoriaMetrics (and optional Logs/Traces) tenant query gateway.
@@ -235,6 +233,7 @@ func New(cfg *Config) (*Gateway, error) {
 		auth:               cfg.Auth,
 		metrics:            cfg.Metrics,
 		rateLimiter:        newRateLimiter(maxTrackedNamespaces),
+		concLimiter:        newConcurrencyLimiter(),
 		maxRange:           maxRange,
 		maxPoints:          maxPoints,
 		maxConcurrentNS:    maxConc,
@@ -245,7 +244,6 @@ func New(cfg *Config) (*Gateway, error) {
 		auditLog:           cfg.AuditLog,
 		log:                log,
 		now:                time.Now,
-		inFlgt:             map[string]int{},
 	}
 
 	gw.proxy = newReverseProxy(target, prefix, transport, log, "VictoriaMetrics")
@@ -318,6 +316,12 @@ func newReverseProxy(target *url.URL, prefix string, transport http.RoundTripper
 	}
 }
 
+var (
+	respHealthOK = []byte("{\"status\":\"ok\"}\n")
+	respReadyOK  = []byte("{\"status\":\"ready\"}\n")
+	respSyncing  = []byte("{\"status\":\"syncing\"}\n")
+)
+
 // ServeHTTP handles health probes and tenant-isolated VictoriaMetrics/Logs/Traces queries.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -325,14 +329,19 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.URL.Path {
 	case "/healthz":
-		writeJSON(w, http.StatusOK, map[string]any{keyStatus: "ok"})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(respHealthOK)
 		return
 	case "/readyz":
+		w.Header().Set("Content-Type", "application/json")
 		if !g.auth.Ready() {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]any{keyStatus: "syncing"})
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write(respSyncing)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{keyStatus: "ready"})
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(respReadyOK)
 		return
 	case "/version":
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -352,9 +361,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !g.isAllowedRoute(r.Method, route) {
-		g.metrics.IncGuardRejection("endpoint_forbidden")
+		g.metrics.IncGuardRejection(reasonEndpointForbidden)
 		g.metrics.ObserveRequest(route.apiPath, http.StatusForbidden, "none", g.now().Sub(start))
-		g.emitAudit(r, route.target, "", "none", route.apiPath, http.StatusForbidden, "endpoint_forbidden")
+		g.emitAudit(r, route.target, "", "none", route.apiPath, http.StatusForbidden, reasonEndpointForbidden)
 		writeJSONError(w, http.StatusForbidden, "endpoint "+r.Method+" "+route.apiPath+" is not exposed by observability-gateway")
 		return
 	}
@@ -380,18 +389,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	effQPS, effBurst, effConc, effMaxRange, effMaxPoints := g.effectiveLimits(limits)
 
 	if !g.rateLimiter.Allow(slotKey, effQPS, effBurst, g.now()) {
-		g.metrics.IncGuardRejection("rate_limited")
+		g.metrics.IncGuardRejection(reasonRateLimited)
 		g.metrics.ObserveRequest(route.apiPath, http.StatusTooManyRequests, id.Kind, g.now().Sub(start))
-		g.emitAudit(r, route.target, id.User, id.Kind, route.apiPath, http.StatusTooManyRequests, "rate_limited")
+		g.emitAudit(r, route.target, id.User, id.Kind, route.apiPath, http.StatusTooManyRequests, reasonRateLimited)
 		w.Header().Set("Retry-After", "1")
 		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("tenant %s exceeded rate limit (%d req/s)", route.target, effQPS))
 		return
 	}
 
-	if !g.acquireNamespaceSlot(slotKey, effConc) {
-		g.metrics.IncGuardRejection("concurrency_limited")
+	if !g.concLimiter.Acquire(slotKey, effConc) {
+		g.metrics.IncGuardRejection(reasonConcurrencyLimited)
 		g.metrics.ObserveRequest(route.apiPath, http.StatusTooManyRequests, id.Kind, g.now().Sub(start))
-		g.emitAudit(r, route.target, id.User, id.Kind, route.apiPath, http.StatusTooManyRequests, "concurrency_limited")
+		g.emitAudit(r, route.target, id.User, id.Kind, route.apiPath, http.StatusTooManyRequests, reasonConcurrencyLimited)
 		w.Header().Set("Retry-After", "1")
 		writeJSONError(w, http.StatusTooManyRequests, fmt.Sprintf("namespace %s exceeded %d concurrent metric queries", route.target, effConc))
 		return
@@ -399,15 +408,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.metrics.IncInflight()
 	defer func() {
 		g.metrics.DecInflight()
-		g.releaseNamespaceSlot(slotKey)
+		g.concLimiter.Release(slotKey)
 	}()
 
 	prep, proxy, prepErr := g.prepareRouteUpstream(r, route, allowedNamespaces, effMaxRange, effMaxPoints)
 	if prepErr != nil {
 		if qe, ok := errors.AsType[*QueryError](prepErr); ok {
-			reason := "query_invalid"
+			reason := reasonQueryInvalid
 			if qe.Status == http.StatusForbidden {
-				reason = "promql_forbidden"
+				reason = reasonPromQLForbidden
 			}
 			g.metrics.IncGuardRejection(reason)
 			g.metrics.ObserveRequest(route.apiPath, qe.Status, id.Kind, g.now().Sub(start))
@@ -560,14 +569,14 @@ func (g *Gateway) emitSlowQuery(target string, id Identity, apiPath string, stat
 func classifyAuthReason(ae *AuthError) string {
 	msg := strings.ToLower(ae.Message)
 	switch {
-	case strings.Contains(msg, "suspended"):
-		return "suspended"
+	case strings.Contains(msg, reasonSuspended):
+		return reasonSuspended
 	case strings.Contains(msg, "mismatch") || strings.Contains(msg, "not match"):
-		return "namespace_mismatch"
+		return reasonNamespaceMismatch
 	case ae.Status == http.StatusForbidden:
-		return "forbidden"
+		return reasonForbidden
 	default:
-		return "invalid_token"
+		return reasonInvalidToken
 	}
 }
 
@@ -575,11 +584,11 @@ func classifyGuardReason(err error) string {
 	msg := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(msg, "query span"):
-		return "range_exceeded"
+		return reasonRangeExceeded
 	case strings.Contains(msg, "points"):
-		return "points_exceeded"
+		return reasonPointsExceeded
 	default:
-		return "query_invalid"
+		return reasonQueryInvalid
 	}
 }
 
@@ -686,13 +695,13 @@ func isAllowedMetricsRoute(method, apiPath string) bool {
 		return false
 	}
 	switch apiPath {
-	case "/api/v1/query",
-		"/api/v1/query_range",
-		"/api/v1/series",
-		"/api/v1/labels",
-		"/api/v1/query_exemplars":
+	case pathAPIQuery,
+		pathAPIQueryRange,
+		pathAPISeries,
+		pathAPILabels,
+		pathAPIExemplars:
 		return true
-	case "/api/v1/status/buildinfo":
+	case pathAPIBuildInfo:
 		return method == http.MethodGet || method == http.MethodHead
 	}
 	if (method == http.MethodGet || method == http.MethodHead) &&
@@ -718,12 +727,10 @@ func isValidLabelName(name string) bool {
 	return true
 }
 
-func (g *Gateway) prepareUpstreamParams(
-	r *http.Request, apiPath string, allowedNamespaces []string, maxRange time.Duration, maxPoints int,
-) (preparedUpstream, error) {
+func parseQueryAndForm(r *http.Request) (url.Values, url.Values, bool, error) {
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: msgInvalidURLQuery}
+		return nil, nil, false, &QueryError{Status: http.StatusBadRequest, Message: msgInvalidURLQuery}
 	}
 
 	var form url.Values
@@ -733,38 +740,48 @@ func (g *Gateway) prepareUpstreamParams(
 		if ct != "" {
 			mediaType, _, mimeErr := mime.ParseMediaType(ct)
 			if mimeErr != nil || mediaType != "application/x-www-form-urlencoded" {
-				return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: msgPostMustBeForm}
+				return nil, nil, false, &QueryError{Status: http.StatusBadRequest, Message: msgPostMustBeForm}
 			}
 			isFormPOST = true
 		}
 		if isFormPOST && r.Body != nil {
 			rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, maxFormBodyBytes+1))
 			if readErr != nil {
-				return preparedUpstream{}, fmt.Errorf("read request body: %w", readErr)
+				return nil, nil, false, fmt.Errorf("read request body: %w", readErr)
 			}
 			if len(rawBody) > maxFormBodyBytes {
-				return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: "request body exceeds 1 MiB limit"}
+				return nil, nil, false, &QueryError{Status: http.StatusBadRequest, Message: "request body exceeds 1 MiB limit"}
 			}
 			parsed, parseErr := url.ParseQuery(string(rawBody))
 			if parseErr != nil {
-				return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: "invalid form body parameters"}
+				return nil, nil, false, &QueryError{Status: http.StatusBadRequest, Message: "invalid form body parameters"}
 			}
 			form = parsed
 		} else if !isFormPOST {
 			if r.ContentLength > 0 {
-				return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: msgPostMustBeForm}
+				return nil, nil, false, &QueryError{Status: http.StatusBadRequest, Message: msgPostMustBeForm}
 			}
 			if r.Body != nil && r.ContentLength < 0 {
 				var peek [1]byte
 				n, _ := r.Body.Read(peek[:])
 				if n > 0 {
-					return preparedUpstream{}, &QueryError{Status: http.StatusBadRequest, Message: msgPostMustBeForm}
+					return nil, nil, false, &QueryError{Status: http.StatusBadRequest, Message: msgPostMustBeForm}
 				}
 			}
 		}
 	}
+	return q, form, isFormPOST, nil
+}
 
-	checkPoints := apiPath == "/api/v1/query_range"
+func (g *Gateway) prepareUpstreamParams(
+	r *http.Request, apiPath string, allowedNamespaces []string, maxRange time.Duration, maxPoints int,
+) (preparedUpstream, error) {
+	q, form, isFormPOST, err := parseQueryAndForm(r)
+	if err != nil {
+		return preparedUpstream{}, err
+	}
+
+	checkPoints := apiPath == pathAPIQueryRange
 	if err := g.validateRangeGuardrails(q, form, checkPoints, maxRange, maxPoints); err != nil {
 		return preparedUpstream{}, err
 	}
@@ -860,8 +877,14 @@ func stripSensitiveHeaders(h http.Header) {
 	h.Del("Forwarded")
 	h.Del("X-Real-Ip")
 	h.Del("X-Scope-Orgid")
+	h.Del("X-Org-Id")
+	h.Del("X-Grafana-Org-Id")
+	h.Del("Accountid")
+	h.Del("Projectid")
 	for k := range h {
-		if hasPrefixFold(k, "x-kubeport-") || hasPrefixFold(k, "x-auth-") || hasPrefixFold(k, "x-forwarded-") {
+		if hasPrefixFold(k, "x-auth-") || hasPrefixFold(k, "x-forwarded-") ||
+			hasPrefixFold(k, "vl-") || hasPrefixFold(k, "vm-") ||
+			hasPrefixFold(k, "x-tenant-") || hasPrefixFold(k, "x-user-") {
 			h.Del(k)
 		}
 	}
@@ -990,32 +1013,6 @@ func parsePromDuration(v string) (time.Duration, error) {
 		}
 	}
 	return 0, fmt.Errorf("unsupported duration %q", v)
-}
-
-func (g *Gateway) acquireNamespaceSlot(key string, limit int) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if len(g.inFlgt) >= maxTrackedNamespaces {
-		for k, v := range g.inFlgt {
-			if v <= 0 {
-				delete(g.inFlgt, k)
-			}
-		}
-	}
-	if g.inFlgt[key] >= limit {
-		return false
-	}
-	g.inFlgt[key]++
-	return true
-}
-
-func (g *Gateway) releaseNamespaceSlot(key string) {
-	g.mu.Lock()
-	g.inFlgt[key]--
-	if g.inFlgt[key] <= 0 {
-		delete(g.inFlgt, key)
-	}
-	g.mu.Unlock()
 }
 
 func extractCredential(r *http.Request) ExtractedCredential {

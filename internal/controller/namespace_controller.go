@@ -199,7 +199,7 @@ func isReservedNamespace(ns, sysNS string) bool {
 		return true
 	}
 	switch ns {
-	case "default", "observability-system", "kubeport-system", "workspace-system", sysNS:
+	case "default", "observability-system", sysNS:
 		return true
 	}
 	return false

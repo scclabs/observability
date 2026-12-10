@@ -18,9 +18,6 @@ package controller
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -41,11 +38,14 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	obs "github.com/scclabs/observability/api/v1alpha1"
@@ -157,7 +157,7 @@ func (r *MetricsViewReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	now := r.now()
 	rotatePending := rotated || (secretExisted && mv.Spec.RotateID != mv.Status.ActiveRotateID)
-	hashes, nextExpiry := computeUserHashes(mv.Status.UserCredentialHashes, gateway.HashToken(viewToken), rotatePending, now, cfg.GracePeriod())
+	hashes, nextExpiry := computeKeyedHashes(mv.Status.UserCredentialHashes, keyIDPrimary, gateway.HashToken(viewToken), nil, rotatePending, now, cfg.GracePeriod())
 	mv.Status.ActiveRotateID = mv.Spec.RotateID
 
 	if rotated {
@@ -296,39 +296,9 @@ func (r *MetricsViewReconciler) ensureViewCredentialsSecret(
 		secretKeyMetricsURL:         []byte(metricsURL),
 	}
 	anns := map[string]string{annotationSecretRotateID: mv.Spec.RotateID}
-	if !exists {
-		newSec := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace:   mv.Namespace,
-				Name:        secName,
-				Annotations: anns,
-				Labels:      map[string]string{labelManagedBy: managedByValue},
-			},
-			Type: corev1.SecretTypeBasicAuth,
-			Data: desired,
-		}
-		if err := controllerutil.SetControllerReference(mv, newSec, r.Scheme); err != nil {
-			return "", false, exists, err
-		}
-		return token, rotated, exists, r.Create(ctx, newSec)
-	}
-	if secretDataContains(sec.Data, desired) && sec.Labels[labelManagedBy] == managedByValue && annotationsMatch(sec.Annotations, anns) {
-		return token, rotated, exists, nil
-	}
-	orig := sec.DeepCopy()
-	if sec.Labels == nil {
-		sec.Labels = map[string]string{}
-	}
-	sec.Labels[labelManagedBy] = managedByValue
-	if sec.Annotations == nil {
-		sec.Annotations = map[string]string{}
-	}
-	maps.Copy(sec.Annotations, anns)
-	if sec.Data == nil {
-		sec.Data = map[string][]byte{}
-	}
-	maps.Copy(sec.Data, desired)
-	return token, rotated, exists, r.Patch(ctx, sec, client.MergeFrom(orig))
+	return token, rotated, exists, reconcileOwnedSecret(
+		ctx, r.Client, r.Scheme, mv, mv.Namespace, secName, corev1.SecretTypeBasicAuth, sec, exists, desired, anns, nil,
+	)
 }
 
 func (r *MetricsViewReconciler) reconcileViewGrafana(
@@ -439,62 +409,17 @@ func (r *MetricsViewReconciler) reconcileViewGrafanaLocalUser(
 		"orgID":      []byte(strconv.FormatInt(orgID, 10)),
 		"role":       []byte(role),
 	}
-	if !exists {
-		newSec := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: mv.Namespace,
-				Name:      secName,
-				Labels:    map[string]string{labelManagedBy: managedByValue},
-			},
-			Type: corev1.SecretTypeOpaque,
-			Data: desired,
-		}
-		if err := controllerutil.SetControllerReference(mv, newSec, r.Scheme); err != nil {
-			return "", err
-		}
-		return secName, r.Create(ctx, newSec)
-	}
-	if secretDataContains(sec.Data, desired) {
-		return secName, nil
-	}
-	orig := sec.DeepCopy()
-	if sec.Data == nil {
-		sec.Data = map[string][]byte{}
-	}
-	maps.Copy(sec.Data, desired)
-	return secName, r.Patch(ctx, sec, client.MergeFrom(orig))
+	return secName, reconcileOwnedSecret(
+		ctx, r.Client, r.Scheme, mv, mv.Namespace, secName, corev1.SecretTypeOpaque, sec, exists, desired, nil, nil,
+	)
 }
 
 func (r *MetricsViewReconciler) deriveViewGrafanaToken(ctx context.Context, viewName, viewUID string) (string, error) {
-	sec := &corev1.Secret{}
-	key := types.NamespacedName{Namespace: r.ConfigNamespace, Name: MasterHMACSecretName}
-	if err := r.apiReader().Get(ctx, key, sec); err != nil {
-		return "", err
-	}
-	master := sec.Data["hmac-key"]
-	if len(master) < 16 {
-		return "", fmt.Errorf("secret %s/%s has invalid hmac-key length", r.ConfigNamespace, MasterHMACSecretName)
-	}
-	mac := hmac.New(sha256.New, master)
-	_, _ = mac.Write([]byte("grafana-view:" + viewName + ":" + viewUID))
-	sum := mac.Sum(nil)
-	return gateway.GrafanaTokenPrefix + hex.EncodeToString(sum[:24]), nil
+	return deriveScopedGrafanaToken(ctx, r.Client, r.apiReader(), r.ConfigNamespace, "grafana-view", viewName, viewUID)
 }
 
 func (r *MetricsViewReconciler) buildGrafanaClient(ctx context.Context, cfg *config.Config) (*grafana.Client, error) {
-	sec := &corev1.Secret{}
-	if err := r.apiReader().Get(ctx, types.NamespacedName{Namespace: r.ConfigNamespace, Name: cfg.Grafana.AdminSecretName}, sec); err != nil {
-		return nil, fmt.Errorf("get Grafana admin Secret %s/%s: %w", r.ConfigNamespace, cfg.Grafana.AdminSecretName, err)
-	}
-	user := strings.TrimSpace(string(sec.Data["admin-user"]))
-	if user == "" {
-		user = strings.TrimSpace(string(sec.Data["username"]))
-	}
-	pass := string(sec.Data["admin-password"])
-	if pass == "" {
-		pass = string(sec.Data["password"])
-	}
-	return grafana.NewClient(cfg.Grafana.AdminURL, user, pass, r.HTTPClient)
+	return newGrafanaClientFromSecret(ctx, r.apiReader(), r.ConfigNamespace, cfg, r.HTTPClient)
 }
 
 func (r *MetricsViewReconciler) reconcileDelete(ctx context.Context, mv *obs.MetricsView, cfg *config.Config) (ctrl.Result, error) {
@@ -543,13 +468,16 @@ func buildViewMetricsURL(externalBase, viewName string) string {
 
 // SetupWithManager registers MetricsViewReconciler with the manager.
 func (r *MetricsViewReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	enqueueViews := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+	enqueueSelectorViews := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
 		list := &obs.MetricsViewList{}
 		if err := mgr.GetClient().List(ctx, list, client.InNamespace(r.ConfigNamespace)); err != nil {
 			return nil
 		}
 		reqs := make([]reconcile.Request, 0, len(list.Items))
 		for i := range list.Items {
+			if list.Items[i].Spec.NamespaceSelector == nil {
+				continue
+			}
 			reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{
 				Namespace: list.Items[i].Namespace,
 				Name:      list.Items[i].Name,
@@ -558,9 +486,18 @@ func (r *MetricsViewReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return reqs
 	})
 
+	nsLabelPred := predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return !maps.Equal(e.ObjectOld.GetLabels(), e.ObjectNew.GetLabels())
+		},
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&obs.MetricsView{}).
-		Watches(&corev1.Namespace{}, enqueueViews).
+		Watches(&corev1.Namespace{}, enqueueSelectorViews, builder.WithPredicates(nsLabelPred)).
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: defaultMaxConcurrentRec}).
 		Named("metricsview").
 		Complete(r)

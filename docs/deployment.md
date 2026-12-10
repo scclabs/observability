@@ -13,10 +13,16 @@
 | `gateway.upstreamURL` | `""` | 上游 VictoriaMetrics 查询基址（如 `http://vmsingle-vmc-vmstack.mon.svc:8428`） |
 | `gateway.externalURL` | `""` | 对外暴露基址（如 `https://metrics.example.com`），用于生成 `status.metricsURL` |
 | `gateway.rotationGracePeriod` | `"5m"` | 凭据轮换时旧密钥保留窗口 |
-| `gateway.auth.crdCredentials` | `true` | 启用原生 `MetricsTenant` 哈希鉴权 |
+| `gateway.auth.crdCredentials` | `true` | 启用原生 `MetricsTenant` / `MetricsView` 哈希鉴权 |
 | `gateway.auth.k8sTokenReview` | `false` | 启用集群内 ServiceAccount `TokenReview` 鉴权 |
-| `gateway.auth.kubeport.url` | `""` | 可选 `kp-apiserver` 地址（未设时自动回退读取 `global.kubeport.apiserverURL`） |
-| `gateway.auth.kubeport.cacheTTL` | `"30s"` | `/v1/auth/verify` 与 `TokenReview` 缓存 TTL（`--auth-cache-ttl`） |
+| `gateway.auth.cacheTTL` | `"30s"` | `TokenReview` 响应缓存 TTL（`--auth-cache-ttl`） |
+| `gateway.auth.jwt.jwksURL` | `""` | 可选标准 Ed25519 (EdDSA) JWKS 地址（`--jwt-jwks-url`） |
+| `gateway.metricsListenAddr` | `":9090"` | 独立内网 Prometheus `/metrics` 监听地址（绝不暴露在业务端口） |
+| `gateway.logsUpstreamURL` | `""` | 可选 VictoriaLogs 查询基址（开启 `/ns/<ns>/logs/...` 隔离查询） |
+| `gateway.tracesUpstreamURL` | `""` | 可选 Tempo/VictoriaTraces 查询基址（开启 `/ns/<ns>/traces/...` 隔离查询） |
+| `gateway.defaultQPS` / `defaultBurst` | `0` / `0` | 全局默认每租户 QPS 令牌桶限流（可由 `MetricsTenant.spec.limits` 覆写并受 `maxAllowedLimits` 约束） |
+| `alerting.backend` | `"none"` | 租户告警编译后端：`none` \| `vmrule` \| `prometheusrule` |
+| `cardinalityMonitor.enabled` | `false` | 开启 VictoriaMetrics TSDB 活跃时间序列基数周期巡检 |
 | `gateway.httpRoute.*` | `enabled=false` | 通过 Gateway API `HTTPRoute` 暴露网关 |
 | `gateway.ingress.*` | `enabled=false` | 通过 Kubernetes `Ingress` 暴露网关 |
 | `grafana.*` | `enabled=false` | 托管多租户 Grafana 自动编排配置，详见 [grafana.md](./grafana.md) |

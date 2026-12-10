@@ -79,10 +79,8 @@ func TestGatewayMultiAuthReadyGateRotationAndGuardrails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var kpVerifyCalls atomic.Int32
-	kpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/.well-known/jwks.json":
+	jwksSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/jwks.json" {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"keys": []map[string]string{{
 					"kty": "OKP",
@@ -91,21 +89,11 @@ func TestGatewayMultiAuthReadyGateRotationAndGuardrails(t *testing.T) {
 					"x":   base64.RawURLEncoding.EncodeToString(pub),
 				}},
 			})
-		case "/v1/auth/verify":
-			kpVerifyCalls.Add(1)
-			ns := r.URL.Query().Get("namespace")
-			if r.Header.Get("Authorization") == "Bearer kp_sk_team_a" && ns == "team-a" {
-				w.Header().Set("X-Kubeport-User", "kp-user@team-a")
-				w.Header().Set("X-Kubeport-Namespace", "team-a")
-				w.WriteHeader(http.StatusOK)
-				return
-			}
-			http.Error(w, "forbidden", http.StatusForbidden)
-		default:
-			http.NotFound(w, r)
+			return
 		}
+		http.NotFound(w, r)
 	}))
-	defer kpSrv.Close()
+	defer jwksSrv.Close()
 
 	var lastPath, lastExtraLabel, lastFormExtraLabel, lastAuthHeader string
 	vmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -158,7 +146,7 @@ func TestGatewayMultiAuthReadyGateRotationAndGuardrails(t *testing.T) {
 	auth, err := NewAuthenticator(AuthConfig{
 		Store:            store,
 		Reviewer:         saRev,
-		KubeportURL:      kpSrv.URL,
+		JWKSURL:          jwksSrv.URL + "/.well-known/jwks.json",
 		ExpectedAudience: "metrics",
 		RequiredScope:    "metrics:read",
 		CacheTTL:         30 * time.Second,
@@ -285,16 +273,7 @@ func TestGatewayMultiAuthReadyGateRotationAndGuardrails(t *testing.T) {
 		t.Fatalf("SA wrong namespace = %d, want 403", respSAWrongNS.StatusCode)
 	}
 
-	// 7. KubePort kp_* key and Ed25519 STS JWT interop both work.
-	reqKP, _ := http.NewRequestWithContext(t.Context(), http.MethodGet,
-		srv.URL+"/ns/team-a/prometheus/api/v1/query?query=up", http.NoBody)
-	reqKP.Header.Set("Authorization", "Bearer kp_sk_team_a")
-	respKP, _ := http.DefaultClient.Do(reqKP)
-	_ = respKP.Body.Close()
-	if respKP.StatusCode != http.StatusOK || kpVerifyCalls.Load() != 1 {
-		t.Fatalf("kp_* key = %d verifyCalls=%d", respKP.StatusCode, kpVerifyCalls.Load())
-	}
-
+	// 7. Standard Ed25519 JWKS JWT works.
 	stsJWT := signTestEd25519JWT(t, priv, "k1", map[string]any{
 		"sub":       "alice@team-a",
 		"aud":       "metrics",
@@ -308,7 +287,7 @@ func TestGatewayMultiAuthReadyGateRotationAndGuardrails(t *testing.T) {
 	respSTS, _ := http.DefaultClient.Do(reqSTS)
 	_ = respSTS.Body.Close()
 	if respSTS.StatusCode != http.StatusOK {
-		t.Fatalf("Ed25519 STS JWT = %d, want 200", respSTS.StatusCode)
+		t.Fatalf("Ed25519 JWT = %d, want 200", respSTS.StatusCode)
 	}
 
 	// 8. Guardrail hardening: /api/v1/metadata blocked (403) and /api/v1/series with excessive start span blocked (400).

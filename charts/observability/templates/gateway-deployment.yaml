@@ -1,7 +1,6 @@
 {{- if and .Values.gateway.enabled .Values.gateway.upstreamURL }}
 {{- $gwName := include "observability.gatewayName" . -}}
 {{- $tag := .Values.gateway.image.tag | default .Chart.AppVersion -}}
-{{- $kpURL := include "observability.kubeportURL" . -}}
 {{- $needK8sAPI := or .Values.gateway.auth.crdCredentials .Values.gateway.auth.k8sTokenReview -}}
 {{- $metricsAddr := .Values.gateway.metricsListenAddr | default ":9090" -}}
 apiVersion: apps/v1
@@ -84,12 +83,13 @@ spec:
             {{- end }}
             - --crd-credentials={{ .Values.gateway.auth.crdCredentials }}
             - --k8s-tokenreview={{ .Values.gateway.auth.k8sTokenReview }}
-            {{- if $kpURL }}
-            - --kubeport-url={{ $kpURL }}
-            - --expected-audience={{ .Values.gateway.auth.kubeport.expectedAudience | default "metrics" }}
-            - --required-scope={{ .Values.gateway.auth.kubeport.requiredScope | default "metrics:read" }}
+            {{- if .Values.gateway.auth.jwt.jwksURL }}
+            - --jwt-jwks-url={{ .Values.gateway.auth.jwt.jwksURL }}
+            - --jwt-audience={{ .Values.gateway.auth.jwt.expectedAudience | default "metrics" }}
+            - --jwt-scope={{ .Values.gateway.auth.jwt.requiredScope | default "metrics:read" }}
+            - --jwt-namespace-claim={{ .Values.gateway.auth.jwt.namespaceClaim | default "namespace" }}
             {{- end }}
-            - --auth-cache-ttl={{ .Values.gateway.auth.kubeport.cacheTTL | default "30s" }}
+            - --auth-cache-ttl={{ .Values.gateway.auth.cacheTTL | default "30s" }}
             - --max-range={{ .Values.gateway.maxRange | default "336h" }}
             - --max-points={{ .Values.gateway.maxPoints | default 11000 }}
             - --max-concurrent-per-ns={{ .Values.gateway.maxConcurrentPerNamespace | default 8 }}

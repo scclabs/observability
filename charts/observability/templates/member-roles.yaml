@@ -1,19 +1,22 @@
-# Aggregated roles consumed by workspace (workspace-admin / workspace-view) and
-# standard Kubernetes RBAC (admin / view) inside tenant namespaces.
+# Standard Kubernetes aggregated RBAC roles (admin / edit / view) inside tenant namespaces.
+# MetricsView is intentionally excluded because it is a platform-administrator-only resource.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: observability-member-admin
   labels:
     {{- include "observability.labels" . | nindent 4 }}
-    workspace.scclabs.dev/aggregate-to-member: admin
     rbac.authorization.k8s.io/aggregate-to-admin: "true"
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    {{- with .Values.memberRoles.extraAdminLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 rules:
   - apiGroups: ["obs.scclabs.dev"]
-    resources: ["metricstenants"]
+    resources: ["metricstenants", "tenantalertrules"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
   - apiGroups: ["obs.scclabs.dev"]
-    resources: ["metricstenants/status"]
+    resources: ["metricstenants/status", "tenantalertrules/status"]
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -22,11 +25,13 @@ metadata:
   name: observability-member-view
   labels:
     {{- include "observability.labels" . | nindent 4 }}
-    workspace.scclabs.dev/aggregate-to-member: view
     rbac.authorization.k8s.io/aggregate-to-view: "true"
+    {{- with .Values.memberRoles.extraViewLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 rules:
   - apiGroups: ["obs.scclabs.dev"]
-    resources: ["metricstenants", "metricstenants/status"]
+    resources: ["metricstenants", "metricstenants/status", "tenantalertrules", "tenantalertrules/status"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["secrets"]

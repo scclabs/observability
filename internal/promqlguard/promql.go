@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -87,6 +88,7 @@ type parenFrame struct {
 type promRewriter struct {
 	expr                string
 	toks                []promToken
+	singleNS            string
 	allowedNS           map[string]struct{}
 	matcherStr          string
 	edits               []promEdit
@@ -158,6 +160,16 @@ func EnforceNamespaces(expr string, namespaces []string) (string, error) {
 	return enforceAllowed(expr, namespaces)
 }
 
+var rewriterPool = sync.Pool{
+	New: func() any {
+		return &promRewriter{
+			toks:  make([]promToken, 0, 32),
+			edits: make([]promEdit, 0, 8),
+			stack: make([]parenFrame, 0, 8),
+		}
+	},
+}
+
 func enforceAllowed(expr string, namespaces []string) (string, error) {
 	if len(expr) > maxPromQLExprBytes {
 		return "", &QueryError{Status: http.StatusBadRequest, Message: "query expression exceeds maximum length"}
@@ -166,7 +178,21 @@ func enforceAllowed(expr string, namespaces []string) (string, error) {
 		return "", &QueryError{Status: http.StatusBadRequest, Message: "empty query expression"}
 	}
 
-	toks, err := lexPromQL(expr)
+	rw := rewriterPool.Get().(*promRewriter)
+	defer func() {
+		rw.expr = ""
+		rw.matcherStr = ""
+		rw.allowedNS = nil
+		rw.withVars = nil
+		rw.toks = rw.toks[:0]
+		rw.edits = rw.edits[:0]
+		rw.stack = rw.stack[:0]
+		if cap(rw.toks) <= 1024 && cap(rw.edits) <= 256 && cap(rw.stack) <= 64 {
+			rewriterPool.Put(rw)
+		}
+	}()
+
+	toks, err := lexPromQLInto(expr, rw.toks[:0])
 	if err != nil {
 		return "", err
 	}
@@ -174,25 +200,31 @@ func enforceAllowed(expr string, namespaces []string) (string, error) {
 		return "", &QueryError{Status: http.StatusBadRequest, Message: "empty query expression"}
 	}
 
-	allowed := make(map[string]struct{}, len(namespaces))
-	for _, ns := range namespaces {
-		allowed[ns] = struct{}{}
-	}
+	var allowed map[string]struct{}
 	var matcherStr string
-	if len(allowed) == 1 {
+	if len(namespaces) == 1 {
 		matcherStr = `namespace="` + namespaces[0] + `"`
 	} else {
-		matcherStr = `namespace=~"` + BuildNamespacesRegex(namespaces) + `"`
+		allowed = make(map[string]struct{}, len(namespaces))
+		for _, ns := range namespaces {
+			allowed[ns] = struct{}{}
+		}
+		if len(allowed) == 1 {
+			matcherStr = `namespace="` + namespaces[0] + `"`
+		} else {
+			matcherStr = `namespace=~"` + BuildNamespacesRegex(namespaces) + `"`
+		}
 	}
 
-	rw := &promRewriter{
-		expr:                expr,
-		toks:                toks,
-		allowedNS:           allowed,
-		matcherStr:          matcherStr,
-		stack:               make([]parenFrame, 0, 8),
-		lastClosedParenKind: parenExpr,
+	rw.expr = expr
+	rw.toks = toks
+	rw.singleNS = ""
+	if len(namespaces) == 1 {
+		rw.singleNS = namespaces[0]
 	}
+	rw.allowedNS = allowed
+	rw.matcherStr = matcherStr
+	rw.lastClosedParenKind = parenExpr
 	if err := rw.walk(); err != nil {
 		return "", err
 	}
@@ -208,7 +240,7 @@ func (rw *promRewriter) walk() error {
 		}
 		switch tok.kind {
 		case tokLBrace:
-			nextIdx, braceEdit, err := validateAndRewriteSelector(rw.expr, rw.toks, i, rw.allowedNS, rw.matcherStr)
+			nextIdx, braceEdit, err := validateAndRewriteSelector(rw.expr, rw.toks, i, rw.singleNS, rw.allowedNS, rw.matcherStr)
 			if err != nil {
 				return err
 			}
@@ -392,7 +424,7 @@ func skipBracketRange(toks []promToken, idx int) (int, error) {
 }
 
 func validateAndRewriteSelector(
-	expr string, toks []promToken, lbraceIdx int, allowedNS map[string]struct{}, matcherStr string,
+	expr string, toks []promToken, lbraceIdx int, singleNS string, allowedNS map[string]struct{}, matcherStr string,
 ) (int, promEdit, error) {
 	rbraceIdx, err := findMatchingRBrace(toks, lbraceIdx)
 	if err != nil {
@@ -416,7 +448,7 @@ func validateAndRewriteSelector(
 
 	for pos < rbraceIdx {
 		trailingComma = false
-		nextPos, isNS, err := validateOneMatcher(expr, toks, pos, rbraceIdx, allowedNS)
+		nextPos, isNS, err := validateOneMatcher(expr, toks, pos, rbraceIdx, singleNS, allowedNS)
 		if err != nil {
 			return 0, promEdit{}, err
 		}
@@ -458,7 +490,7 @@ func findMatchingRBrace(toks []promToken, lbraceIdx int) (int, error) {
 	return 0, &QueryError{Status: http.StatusBadRequest, Message: "unclosed '{' in label selector"}
 }
 
-func validateOneMatcher(expr string, toks []promToken, pos, rbraceIdx int, allowedNS map[string]struct{}) (int, bool, error) {
+func validateOneMatcher(expr string, toks []promToken, pos, rbraceIdx int, singleNS string, allowedNS map[string]struct{}) (int, bool, error) {
 	if toks[pos].kind == tokComma {
 		return 0, false, &QueryError{Status: http.StatusBadRequest, Message: "unexpected ',' in label selector"}
 	}
@@ -485,7 +517,7 @@ func validateOneMatcher(expr string, toks []promToken, pos, rbraceIdx int, allow
 	pos++
 
 	if labelName == namespaceLabelName {
-		if err := checkNamespaceMatcher(op, val, allowedNS); err != nil {
+		if err := checkNamespaceMatcher(op, val, singleNS, allowedNS); err != nil {
 			return 0, false, err
 		}
 		return pos, true, nil
@@ -508,16 +540,23 @@ func extractMatcherLabelName(expr string, tok promToken) (string, error) {
 	}
 }
 
-func checkNamespaceMatcher(op, val string, allowedNS map[string]struct{}) error {
+func checkNamespaceMatcher(op, val, singleNS string, allowedNS map[string]struct{}) error {
+	isAllowed := func(v string) bool {
+		if singleNS != "" {
+			return v == singleNS
+		}
+		_, ok := allowedNS[v]
+		return ok
+	}
 	switch op {
 	case "!=", "!~":
 		return &QueryError{Status: http.StatusForbidden, Message: "negative namespace matcher is forbidden"}
 	case "=":
-		if _, ok := allowedNS[val]; !ok {
+		if !isAllowed(val) {
 			return &QueryError{Status: http.StatusForbidden, Message: "cross-namespace selector is forbidden"}
 		}
 	case "=~":
-		if _, ok := allowedNS[val]; !ok {
+		if !isAllowed(val) {
 			return &QueryError{Status: http.StatusForbidden, Message: "wildcard or cross-namespace regex matcher is forbidden"}
 		}
 	}
@@ -542,8 +581,7 @@ var singleCharTokens = [256]promTokKind{
 	'^': tokOp,
 }
 
-func lexPromQL(expr string) ([]promToken, error) {
-	toks := make([]promToken, 0, 16)
+func lexPromQLInto(expr string, toks []promToken) ([]promToken, error) {
 	n := len(expr)
 	for i := 0; i < n; {
 		c := expr[i]

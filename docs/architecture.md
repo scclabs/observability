@@ -16,9 +16,9 @@
 
 `observability-gateway` 按请求凭据特征匹配鉴权源（Fail-Closed）：
 
-1. **`obs_u_*` / `obs_g_*`（原生 CRD 哈希鉴权，默认开启）**：支持 HTTP Basic Auth 与 `Authorization: Bearer`，基于预解码 `[32]byte` SHA-256 摘要做常量时间比对（零网络调用、零内存拷贝查询）。
+1. **`obs_u_*` / `obs_g_*` / `obs_v_*`（原生 CRD 哈希鉴权，默认开启）**：支持 HTTP Basic Auth 与 `Authorization: Bearer`，基于预解码 `[32]byte` SHA-256 摘要做常量时间比对（零网络调用、零内存拷贝查询）。
 2. **Kubernetes ServiceAccount JWT（`gateway.auth.k8sTokenReview=true` 时开启）**：通过 `TokenReview` 校验 Pod 令牌，仅允许 `system:serviceaccount:<ns>:*` 查询 `/ns/<ns>/prometheus`（内置 `singleflight` 并发去重与有界 LRU 缓存）。
-3. **KubePort `kp_*` Key 与 Ed25519 STS JWT（配置 `gateway.auth.kubeport.url` 或伞状 Chart `global.kubeport.apiserverURL` 时开启）**：分别通过 `singleflight` + 有界 LRU 缓存的 `/v1/auth/verify` 与本地 JWKS 验签（校验 `exp`、`nbf`、`aud`、`scope` 与唯一 `kid`）。
+3. **标准 Ed25519 (EdDSA) JWKS JWT（配置 `gateway.auth.jwt.jwksURL` 时开启）**：通过本地 JWKS 验签（校验 `exp`、`nbf`、`aud`、`scope`、自定义 `namespaceClaim` 与唯一 `kid`），与任何外部身份系统解耦对接。
 
 ## 3. 强制查询隔离与护栏
 

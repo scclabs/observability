@@ -19,53 +19,167 @@ package gateway
 import (
 	"fmt"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 )
 
-var durationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
+var durationBuckets = [...]float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
 
-type reqMetricKey struct {
-	endpoint    string
-	statusClass string
-	authSource  string
+const (
+	epQuery = iota
+	epQueryRange
+	epSeries
+	epLabels
+	epLabelValues
+	epExemplars
+	epBuildInfo
+	epLogs
+	epTraces
+	epInvalid
+	epOther
+	epCount
+)
+
+const (
+	pathAPIQuery        = "/api/v1/query"
+	pathAPIQueryRange   = "/api/v1/query_range"
+	pathAPISeries       = "/api/v1/series"
+	pathAPILabels       = "/api/v1/labels"
+	pathAPIExemplars    = "/api/v1/query_exemplars"
+	pathAPIBuildInfo    = "/api/v1/status/buildinfo"
+	pathAPITracesSearch = "/api/search"
+
+	authKindCRDUser     = "crd-user"
+	authKindCRDGrafana  = "crd-grafana"
+	authKindViewUser    = "view-user"
+	authKindViewGrafana = "view-grafana"
+	authKindK8sSA       = "k8s-sa"
+	authKindJWT         = "jwt"
+
+	reasonInvalidToken      = "invalid_token"
+	reasonSuspended         = "suspended"
+	reasonNamespaceMismatch = "namespace_mismatch"
+	reasonForbidden         = "forbidden"
+
+	reasonEndpointForbidden  = "endpoint_forbidden"
+	reasonPromQLForbidden    = "promql_forbidden"
+	reasonRangeExceeded      = "range_exceeded"
+	reasonPointsExceeded     = "points_exceeded"
+	reasonConcurrencyLimited = "concurrency_limited"
+	reasonRateLimited        = "rate_limited"
+	reasonQueryInvalid       = "query_invalid"
+)
+
+var endpointNames = [epCount]string{
+	epQuery:       pathAPIQuery,
+	epQueryRange:  pathAPIQueryRange,
+	epSeries:      pathAPISeries,
+	epLabels:      pathAPILabels,
+	epLabelValues: "/api/v1/label/:name/values",
+	epExemplars:   pathAPIExemplars,
+	epBuildInfo:   pathAPIBuildInfo,
+	epLogs:        "/select/logsql",
+	epTraces:      pathAPITracesSearch,
+	epInvalid:     "invalid",
+	epOther:       "other",
 }
 
-type histData struct {
-	buckets [12]uint64
-	count   uint64
-	sum     float64
+const (
+	sc2xx = iota
+	sc3xx
+	sc4xx
+	sc5xx
+	scOther
+	scCount
+)
+
+var statusClassNames = [scCount]string{"2xx", "3xx", "4xx", "5xx", "other"}
+
+const (
+	srcNone = iota
+	srcCRDUser
+	srcCRDGrafana
+	srcViewUser
+	srcViewGrafana
+	srcK8sSA
+	srcJWT
+	srcCount
+)
+
+var authSourceNames = [srcCount]string{
+	srcNone:        "none",
+	srcCRDUser:     authKindCRDUser,
+	srcCRDGrafana:  authKindCRDGrafana,
+	srcViewUser:    authKindViewUser,
+	srcViewGrafana: authKindViewGrafana,
+	srcK8sSA:       authKindK8sSA,
+	srcJWT:         authKindJWT,
 }
 
-// Metrics collects low-cardinality Prometheus metrics using Go stdlib only
-// to preserve the internal/gateway zero-dependency boundary.
+const (
+	afInvalidToken = iota
+	afSuspended
+	afNamespaceMismatch
+	afForbidden
+	afCount
+)
+
+var authFailureNames = [afCount]string{
+	afInvalidToken:      reasonInvalidToken,
+	afSuspended:         reasonSuspended,
+	afNamespaceMismatch: reasonNamespaceMismatch,
+	afForbidden:         reasonForbidden,
+}
+
+const (
+	grEndpointForbidden = iota
+	grPromQLForbidden
+	grRangeExceeded
+	grPointsExceeded
+	grConcurrencyLimited
+	grRateLimited
+	grQueryInvalid
+	grCount
+)
+
+var guardRejectionNames = [grCount]string{
+	grEndpointForbidden:  reasonEndpointForbidden,
+	grPromQLForbidden:    reasonPromQLForbidden,
+	grRangeExceeded:      reasonRangeExceeded,
+	grPointsExceeded:     reasonPointsExceeded,
+	grConcurrencyLimited: reasonConcurrencyLimited,
+	grRateLimited:        reasonRateLimited,
+	grQueryInvalid:       reasonQueryInvalid,
+}
+
+type atomicHist struct {
+	buckets [len(durationBuckets)]atomic.Uint64
+	count   atomic.Uint64
+	sumNs   atomic.Uint64
+}
+
+// Metrics collects low-cardinality Prometheus metrics using Go stdlib only and
+// 100% lock-free preallocated atomic slots on the hot path.
 type Metrics struct {
 	inflight      atomic.Int64
 	syncedTenants func() int
 	syncedViews   func() int
 
-	mu           sync.RWMutex
-	requests     map[reqMetricKey]uint64
-	durations    map[string]*histData
-	authFailures map[string]uint64
-	guardRejects map[string]uint64
-	authCache    map[string]uint64
+	requests     [epCount][scCount][srcCount]atomic.Uint64
+	durations    [epCount]atomicHist
+	authFailures [afCount]atomic.Uint64
+	guardRejects [grCount]atomic.Uint64
+	cacheHits    atomic.Uint64
+	cacheMisses  atomic.Uint64
 }
 
-// NewMetrics creates a stdlib-only gateway metrics collector.
+// NewMetrics creates a lock-free stdlib-only gateway metrics collector.
 func NewMetrics(syncedTenants, syncedViews func() int) *Metrics {
 	return &Metrics{
 		syncedTenants: syncedTenants,
 		syncedViews:   syncedViews,
-		requests:      make(map[reqMetricKey]uint64, 32),
-		durations:     make(map[string]*histData, 16),
-		authFailures:  make(map[string]uint64, 8),
-		guardRejects:  make(map[string]uint64, 8),
-		authCache:     make(map[string]uint64, 4),
 	}
 }
 
@@ -85,55 +199,72 @@ func (m *Metrics) ObserveRequest(endpoint string, status int, authSource string,
 	if m == nil {
 		return
 	}
-	ep := normalizeMetricEndpoint(endpoint)
-	sc := statusClass(status)
-	if authSource == "" {
-		authSource = "none"
-	}
-	sec := dur.Seconds()
+	ep := endpointIndex(endpoint)
+	sc := statusClassIndex(status)
+	src := authSourceIndex(authSource)
 
-	m.mu.Lock()
-	m.requests[reqMetricKey{endpoint: ep, statusClass: sc, authSource: authSource}]++
-	h, ok := m.durations[ep]
-	if !ok {
-		h = &histData{}
-		m.durations[ep] = h
-	}
-	for i, b := range durationBuckets {
-		if sec <= b {
-			h.buckets[i]++
+	m.requests[ep][sc][src].Add(1)
+
+	h := &m.durations[ep]
+	sec := dur.Seconds()
+	for i, bound := range durationBuckets {
+		if sec <= bound {
+			h.buckets[i].Add(1)
 		}
 	}
-	h.count++
-	h.sum += sec
-	m.mu.Unlock()
+	h.count.Add(1)
+	if dur > 0 {
+		h.sumNs.Add(uint64(dur.Nanoseconds()))
+	}
 }
 
 func (m *Metrics) IncAuthFailure(reason string) {
 	if m == nil {
 		return
 	}
-	m.mu.Lock()
-	m.authFailures[reason]++
-	m.mu.Unlock()
+	switch reason {
+	case reasonSuspended:
+		m.authFailures[afSuspended].Add(1)
+	case reasonNamespaceMismatch:
+		m.authFailures[afNamespaceMismatch].Add(1)
+	case reasonForbidden:
+		m.authFailures[afForbidden].Add(1)
+	default:
+		m.authFailures[afInvalidToken].Add(1)
+	}
 }
 
 func (m *Metrics) IncGuardRejection(reason string) {
 	if m == nil {
 		return
 	}
-	m.mu.Lock()
-	m.guardRejects[reason]++
-	m.mu.Unlock()
+	switch reason {
+	case reasonEndpointForbidden:
+		m.guardRejects[grEndpointForbidden].Add(1)
+	case reasonPromQLForbidden:
+		m.guardRejects[grPromQLForbidden].Add(1)
+	case reasonRangeExceeded:
+		m.guardRejects[grRangeExceeded].Add(1)
+	case reasonPointsExceeded:
+		m.guardRejects[grPointsExceeded].Add(1)
+	case reasonConcurrencyLimited:
+		m.guardRejects[grConcurrencyLimited].Add(1)
+	case reasonRateLimited:
+		m.guardRejects[grRateLimited].Add(1)
+	default:
+		m.guardRejects[grQueryInvalid].Add(1)
+	}
 }
 
 func (m *Metrics) IncAuthCache(result string) {
 	if m == nil {
 		return
 	}
-	m.mu.Lock()
-	m.authCache[result]++
-	m.mu.Unlock()
+	if result == "hit" {
+		m.cacheHits.Add(1)
+	} else {
+		m.cacheMisses.Add(1)
+	}
 }
 
 // Handler returns an http.Handler serving Prometheus exposition format on /metrics.
@@ -148,49 +279,60 @@ func (m *Metrics) serveMetrics(w http.ResponseWriter, _ *http.Request) {
 	var b strings.Builder
 	b.Grow(4096)
 
-	m.mu.RLock()
-	reqs := make([]reqMetricKey, 0, len(m.requests))
-	for k := range m.requests {
-		reqs = append(reqs, k)
-	}
-	slices.SortFunc(reqs, func(a, c reqMetricKey) int {
-		if a.endpoint != c.endpoint {
-			return strings.Compare(a.endpoint, c.endpoint)
-		}
-		if a.statusClass != c.statusClass {
-			return strings.Compare(a.statusClass, c.statusClass)
-		}
-		return strings.Compare(a.authSource, c.authSource)
-	})
 	b.WriteString("# HELP obs_gateway_requests_total Total HTTP requests handled by observability-gateway.\n")
 	b.WriteString("# TYPE obs_gateway_requests_total counter\n")
-	for _, k := range reqs {
-		fmt.Fprintf(&b, "obs_gateway_requests_total{endpoint=%q,status_class=%q,auth_source=%q} %d\n",
-			k.endpoint, k.statusClass, k.authSource, m.requests[k])
+	for ep := range epCount {
+		for sc := range scCount {
+			for src := range srcCount {
+				if v := m.requests[ep][sc][src].Load(); v > 0 {
+					fmt.Fprintf(&b, "obs_gateway_requests_total{endpoint=%q,status_class=%q,auth_source=%q} %d\n",
+						endpointNames[ep], statusClassNames[sc], authSourceNames[src], v)
+				}
+			}
+		}
 	}
 
-	eps := make([]string, 0, len(m.durations))
-	for ep := range m.durations {
-		eps = append(eps, ep)
-	}
-	slices.Sort(eps)
 	b.WriteString("# HELP obs_gateway_request_duration_seconds Request latency distribution in seconds.\n")
 	b.WriteString("# TYPE obs_gateway_request_duration_seconds histogram\n")
-	for _, ep := range eps {
-		h := m.durations[ep]
+	for ep := range epCount {
+		h := &m.durations[ep]
+		cnt := h.count.Load()
+		if cnt == 0 {
+			continue
+		}
 		for i, bound := range durationBuckets {
 			fmt.Fprintf(&b, "obs_gateway_request_duration_seconds_bucket{endpoint=%q,le=%q} %d\n",
-				ep, strconv.FormatFloat(bound, 'f', -1, 64), h.buckets[i])
+				endpointNames[ep], strconv.FormatFloat(bound, 'f', -1, 64), h.buckets[i].Load())
 		}
-		fmt.Fprintf(&b, "obs_gateway_request_duration_seconds_bucket{endpoint=%q,le=\"+Inf\"} %d\n", ep, h.count)
-		fmt.Fprintf(&b, "obs_gateway_request_duration_seconds_sum{endpoint=%q} %.6f\n", ep, h.sum)
-		fmt.Fprintf(&b, "obs_gateway_request_duration_seconds_count{endpoint=%q} %d\n", ep, h.count)
+		fmt.Fprintf(&b, "obs_gateway_request_duration_seconds_bucket{endpoint=%q,le=\"+Inf\"} %d\n", endpointNames[ep], cnt)
+		fmt.Fprintf(&b, "obs_gateway_request_duration_seconds_sum{endpoint=%q} %.6f\n", endpointNames[ep], float64(h.sumNs.Load())/1e9)
+		fmt.Fprintf(&b, "obs_gateway_request_duration_seconds_count{endpoint=%q} %d\n", endpointNames[ep], cnt)
 	}
 
-	writeCounterMap(&b, "obs_gateway_auth_failures_total", "Total authentication/authorization rejections.", "reason", m.authFailures)
-	writeCounterMap(&b, "obs_gateway_query_guard_rejections_total", "Total query guardrail and rate-limit rejections.", "reason", m.guardRejects)
-	writeCounterMap(&b, "obs_gateway_auth_cache_total", "Total auth cache lookups.", "result", m.authCache)
-	m.mu.RUnlock()
+	b.WriteString("# HELP obs_gateway_auth_failures_total Total authentication/authorization rejections.\n")
+	b.WriteString("# TYPE obs_gateway_auth_failures_total counter\n")
+	for i := range afCount {
+		if v := m.authFailures[i].Load(); v > 0 {
+			fmt.Fprintf(&b, "obs_gateway_auth_failures_total{reason=%q} %d\n", authFailureNames[i], v)
+		}
+	}
+
+	b.WriteString("# HELP obs_gateway_query_guard_rejections_total Total query guardrail and rate-limit rejections.\n")
+	b.WriteString("# TYPE obs_gateway_query_guard_rejections_total counter\n")
+	for i := range grCount {
+		if v := m.guardRejects[i].Load(); v > 0 {
+			fmt.Fprintf(&b, "obs_gateway_query_guard_rejections_total{reason=%q} %d\n", guardRejectionNames[i], v)
+		}
+	}
+
+	b.WriteString("# HELP obs_gateway_auth_cache_total Total auth cache lookups.\n")
+	b.WriteString("# TYPE obs_gateway_auth_cache_total counter\n")
+	if v := m.cacheHits.Load(); v > 0 {
+		fmt.Fprintf(&b, "obs_gateway_auth_cache_total{result=\"hit\"} %d\n", v)
+	}
+	if v := m.cacheMisses.Load(); v > 0 {
+		fmt.Fprintf(&b, "obs_gateway_auth_cache_total{result=\"miss\"} %d\n", v)
+	}
 
 	b.WriteString("# HELP obs_gateway_inflight_queries Current number of in-flight upstream queries.\n")
 	b.WriteString("# TYPE obs_gateway_inflight_queries gauge\n")
@@ -217,43 +359,69 @@ func (m *Metrics) serveMetrics(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(b.String()))
 }
 
-func writeCounterMap(b *strings.Builder, name, help, label string, data map[string]uint64) {
-	keys := make([]string, 0, len(data))
-	for k := range data {
-		keys = append(keys, k)
+func endpointIndex(apiPath string) int {
+	switch apiPath {
+	case pathAPIQuery:
+		return epQuery
+	case pathAPIQueryRange:
+		return epQueryRange
+	case pathAPISeries:
+		return epSeries
+	case pathAPILabels:
+		return epLabels
+	case pathAPIExemplars:
+		return epExemplars
+	case pathAPIBuildInfo:
+		return epBuildInfo
+	case "invalid":
+		return epInvalid
 	}
-	slices.Sort(keys)
-	fmt.Fprintf(b, "# HELP %s %s\n", name, help)
-	fmt.Fprintf(b, "# TYPE %s counter\n", name)
-	for _, k := range keys {
-		fmt.Fprintf(b, "%s{%s=%q} %d\n", name, label, k, data[k])
+	if strings.HasPrefix(apiPath, "/api/v1/label/") && strings.HasSuffix(apiPath, "/values") {
+		return epLabelValues
+	}
+	if strings.HasPrefix(apiPath, "/select/logsql/") {
+		return epLogs
+	}
+	if strings.HasPrefix(apiPath, pathAPITracesSearch) || apiPath == "/api/echo" {
+		return epTraces
+	}
+	return epOther
+}
+
+func statusClassIndex(status int) int {
+	switch {
+	case status >= 200 && status < 300:
+		return sc2xx
+	case status >= 300 && status < 400:
+		return sc3xx
+	case status >= 400 && status < 500:
+		return sc4xx
+	case status >= 500:
+		return sc5xx
+	default:
+		return scOther
 	}
 }
 
-func statusClass(status int) string {
-	switch {
-	case status >= 200 && status < 300:
-		return "2xx"
-	case status >= 300 && status < 400:
-		return "3xx"
-	case status >= 400 && status < 500:
-		return "4xx"
-	case status >= 500:
-		return "5xx"
+func authSourceIndex(src string) int {
+	switch src {
+	case authKindCRDUser:
+		return srcCRDUser
+	case authKindCRDGrafana:
+		return srcCRDGrafana
+	case authKindViewUser:
+		return srcViewUser
+	case authKindViewGrafana:
+		return srcViewGrafana
+	case authKindK8sSA:
+		return srcK8sSA
+	case authKindJWT:
+		return srcJWT
 	default:
-		return "other"
+		return srcNone
 	}
 }
 
 func normalizeMetricEndpoint(apiPath string) string {
-	if strings.HasPrefix(apiPath, "/api/v1/label/") && strings.HasSuffix(apiPath, "/values") {
-		return "/api/v1/label/:name/values"
-	}
-	if strings.HasPrefix(apiPath, "/api/search/tag/") && strings.HasSuffix(apiPath, "/values") {
-		return "/api/search/tag/:name/values"
-	}
-	if apiPath == "" {
-		return "other"
-	}
-	return apiPath
+	return endpointNames[endpointIndex(apiPath)]
 }
