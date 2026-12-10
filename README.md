@@ -16,7 +16,6 @@
 
 ```bash
 helm upgrade --install observability oci://ghcr.io/scclabs/charts/observability \
-  --version 0.1.0 \
   --namespace observability-system --create-namespace \
   --set gateway.upstreamURL=http://vmsingle-vmc-vmstack.mon.svc:8428 \
   --set gateway.externalURL=https://metrics.example.com
@@ -36,3 +35,4 @@ kubectl -n my-project get mt default
 | [多租户 Grafana 接入](./docs/grafana.md) | 用户自建 Grafana 对接、平台托管 Grafana 防越权隔离、OIDC 与本地账号 |
 | [开发与排障](./docs/development.md) | 本地构建、envtest 测试、代码生成与常见状态排查 |
 | [常见功能扩展实施方案](./docs/feature-implementation-plan.md) | 自身可观测性、限流审计、租户告警、自动轮换、GitOps 大盘、跨命名空间视图与多信号演进方案 |
+| [架构解耦、简化与性能优化实施方案](./docs/architecture-hardening-and-optimization-plan.md) | 去耦合、代码简化、安全与 Bug 修复、控制面/数据面极致性能与一致性门禁方案 |
