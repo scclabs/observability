@@ -66,6 +66,9 @@ spec:
             {{- if .Values.manager.leaderElection }}
             - --leader-elect
             {{- end }}
+            {{- if .Values.manager.autoEnableSelector }}
+            - --auto-enable-selector={{ .Values.manager.autoEnableSelector }}
+            {{- end }}
           ports:
             - name: healthz
               containerPort: 8081

@@ -13,6 +13,9 @@ manager:
     pullPolicy: IfNotPresent
   replicas: 1
   leaderElection: false
+  # Optional Kubernetes label selector for Namespaces to auto-enable MetricsTenant/default
+  # (e.g. "workspace.scclabs.dev/name"). Namespaces with obs.scclabs.dev/enabled=false opt out.
+  autoEnableSelector: ""
   metrics:
     enabled: true
     port: 8080
@@ -170,5 +173,7 @@ networkPolicy:
 
 # Standard Kubernetes aggregated RBAC roles for tenant namespaces
 memberRoles:
+  # Aggregate observability member roles into workspace.scclabs.dev admin/edit/view ClusterRoles
+  aggregateToWorkspaceRoles: true
   extraAdminLabels: {}
   extraViewLabels: {}

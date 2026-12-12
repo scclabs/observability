@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -52,12 +53,15 @@ const (
 	labelManagedBy = "app.kubernetes.io/managed-by"
 	managedByValue = "observability"
 	valueTrue      = "true"
+	valueFalse     = "false"
 )
 
-// NamespaceReconciler maintains MetricsTenant/default in Namespaces labelled obs.scclabs.dev/enabled=true.
+// NamespaceReconciler maintains MetricsTenant/default in Namespaces labelled obs.scclabs.dev/enabled=true
+// or matching AutoEnableSelector (unless explicitly opted out with obs.scclabs.dev/enabled=false).
 type NamespaceReconciler struct {
 	client.Client
-	SystemNamespace string
+	SystemNamespace    string
+	AutoEnableSelector labels.Selector
 }
 
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
@@ -76,7 +80,7 @@ func (r *NamespaceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, nil
 	}
 
-	enabled := ns.Labels[LabelEnabled] == valueTrue
+	enabled := r.isNamespaceEnabled(ns.Labels)
 	existing := &obs.MetricsTenant{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: ns.Name, Name: SingletonName}, existing)
 	exists := err == nil
@@ -141,12 +145,22 @@ func (r *NamespaceReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
+func (r *NamespaceReconciler) isNamespaceEnabled(lbls map[string]string) bool {
+	if lbls[LabelEnabled] == valueTrue {
+		return true
+	}
+	if lbls[LabelEnabled] == valueFalse {
+		return false
+	}
+	return r.AutoEnableSelector != nil && r.AutoEnableSelector.Matches(labels.Set(lbls))
+}
+
 func (r *NamespaceReconciler) namespacePredicate() predicate.Predicate {
 	return predicate.Funcs{
 		CreateFunc: func(e event.CreateEvent) bool {
 			return e.Object != nil &&
 				!isReservedNamespace(e.Object.GetName(), r.SystemNamespace) &&
-				e.Object.GetLabels()[LabelEnabled] == valueTrue
+				r.isNamespaceEnabled(e.Object.GetLabels())
 		},
 		DeleteFunc:  func(_ event.DeleteEvent) bool { return false },
 		GenericFunc: func(_ event.GenericEvent) bool { return false },
@@ -157,10 +171,16 @@ func (r *NamespaceReconciler) namespacePredicate() predicate.Predicate {
 			if isReservedNamespace(e.ObjectNew.GetName(), r.SystemNamespace) || !e.ObjectNew.GetDeletionTimestamp().IsZero() {
 				return false
 			}
-			if e.ObjectOld.GetLabels()[LabelEnabled] != e.ObjectNew.GetLabels()[LabelEnabled] {
+			oldLabels := e.ObjectOld.GetLabels()
+			newLabels := e.ObjectNew.GetLabels()
+			if oldLabels[LabelEnabled] != newLabels[LabelEnabled] {
 				return true
 			}
-			return e.ObjectNew.GetLabels()[LabelEnabled] == valueTrue &&
+			if r.AutoEnableSelector != nil &&
+				r.AutoEnableSelector.Matches(labels.Set(oldLabels)) != r.AutoEnableSelector.Matches(labels.Set(newLabels)) {
+				return true
+			}
+			return r.isNamespaceEnabled(newLabels) &&
 				e.ObjectOld.GetAnnotations()[AnnotationGrafanaRole] != e.ObjectNew.GetAnnotations()[AnnotationGrafanaRole]
 		},
 	}
@@ -195,7 +215,7 @@ func parseAnnotatedRole(raw string) obs.GrafanaRole {
 }
 
 func isReservedNamespace(ns, sysNS string) bool {
-	if ns == "" || strings.HasPrefix(ns, "kube-") {
+	if ns == "" || strings.HasPrefix(ns, "kube-") || strings.HasSuffix(ns, "-build") {
 		return true
 	}
 	switch ns {

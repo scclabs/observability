@@ -22,10 +22,12 @@ import (
 	"flag"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -59,6 +61,7 @@ func main() {
 		enableHTTP2          bool
 		configNamespace      string
 		configName           string
+		autoEnableSelector   string
 		tlsOpts              []func(*tls.Config)
 	)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0",
@@ -70,6 +73,8 @@ func main() {
 	flag.StringVar(&configNamespace, "config-namespace", "observability-system",
 		"Namespace containing observability-config ConfigMap and secrets.")
 	flag.StringVar(&configName, "config-name", "observability-config", "Name of the operator configuration ConfigMap.")
+	flag.StringVar(&autoEnableSelector, "auto-enable-selector", "",
+		"Optional label selector for Namespaces to auto-enable MetricsTenant/default.")
 
 	opts := zap.Options{Development: false}
 	opts.BindFlags(flag.CommandLine)
@@ -111,9 +116,20 @@ func main() {
 		os.Exit(1)
 	}
 
+	var parsedAutoEnableSelector labels.Selector
+	if trimmed := strings.TrimSpace(autoEnableSelector); trimmed != "" {
+		var parseErr error
+		parsedAutoEnableSelector, parseErr = labels.Parse(trimmed)
+		if parseErr != nil {
+			setupLog.Error(parseErr, "invalid --auto-enable-selector", "selector", trimmed)
+			os.Exit(1)
+		}
+	}
+
 	if err := (&controller.NamespaceReconciler{
-		Client:          mgr.GetClient(),
-		SystemNamespace: configNamespace,
+		Client:             mgr.GetClient(),
+		SystemNamespace:    configNamespace,
+		AutoEnableSelector: parsedAutoEnableSelector,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Namespace")
 		os.Exit(1)
@@ -192,6 +208,7 @@ func main() {
 		"commit", version.Commit,
 		"configNamespace", configNamespace,
 		"configName", configName,
+		"autoEnableSelector", strings.TrimSpace(autoEnableSelector),
 	)
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		setupLog.Error(err, "problem running manager")
