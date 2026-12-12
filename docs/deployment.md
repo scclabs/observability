@@ -9,6 +9,7 @@
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `manager.replicas` / `leaderElection` | `1` / `false` | 控制面副本数与选主开关（多副本时设为 `true`） |
+| `manager.autoEnableSelector` | `""` | 可选 Namespace 标签选择器（如 `workspace.scclabs.dev/name`），匹配的命名空间自动创建 `MetricsTenant/default`（显式 `obs.scclabs.dev/enabled=false` 可退出；`*-build` 命名空间始终跳过） |
 | `gateway.enabled` | `true` | 是否启用数据面网关（需同时配置非空 `gateway.upstreamURL` 才会渲染 Deployment） |
 | `gateway.upstreamURL` | `""` | 上游 VictoriaMetrics 查询基址（如 `http://vmsingle-vmc-vmstack.mon.svc:8428`） |
 | `gateway.externalURL` | `""` | 对外暴露基址（如 `https://metrics.example.com`），用于生成 `status.metricsURL` |
@@ -26,3 +27,4 @@
 | `gateway.httpRoute.*` | `enabled=false` | 通过 Gateway API `HTTPRoute` 暴露网关 |
 | `gateway.ingress.*` | `enabled=false` | 通过 Kubernetes `Ingress` 暴露网关 |
 | `grafana.*` | `enabled=false` | 托管多租户 Grafana 自动编排配置，详见 [grafana.md](./grafana.md) |
+| `memberRoles.aggregateToWorkspaceRoles` | `true` | 将 `observability-member-admin` / `observability-member-view` 自动聚合至 `workspace.scclabs.dev` 的 `admin`/`edit`/`view` 角色 |

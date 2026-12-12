@@ -8,6 +8,10 @@ metadata:
     {{- include "observability.labels" . | nindent 4 }}
     rbac.authorization.k8s.io/aggregate-to-admin: "true"
     rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    {{- if .Values.memberRoles.aggregateToWorkspaceRoles }}
+    workspace.scclabs.dev/aggregate-to-admin: "true"
+    workspace.scclabs.dev/aggregate-to-edit: "true"
+    {{- end }}
     {{- with .Values.memberRoles.extraAdminLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
@@ -26,6 +30,9 @@ metadata:
   labels:
     {{- include "observability.labels" . | nindent 4 }}
     rbac.authorization.k8s.io/aggregate-to-view: "true"
+    {{- if .Values.memberRoles.aggregateToWorkspaceRoles }}
+    workspace.scclabs.dev/aggregate-to-view: "true"
+    {{- end }}
     {{- with .Values.memberRoles.extraViewLabels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

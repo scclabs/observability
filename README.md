@@ -6,7 +6,7 @@
 
 | 组件 / CRD | 说明 |
 | --- | --- |
-| `observability-manager` | 控制面算子：监听 `obs.scclabs.dev/enabled=true` 标签、`MetricsTenant`、`TenantAlertRule` 与 `MetricsView` CRD，签发/自动轮换凭据、编译隔离告警规则、监控租户基数并无状态调谐托管 Grafana |
+| `observability-manager` | 控制面算子：监听 `obs.scclabs.dev/enabled=true` 标签（或 `--auto-enable-selector` 选择器）、`MetricsTenant`、`TenantAlertRule` 与 `MetricsView` CRD，签发/自动轮换凭据、编译隔离告警规则、监控租户基数并无状态调谐托管 Grafana |
 | `observability-gateway` | 无状态数据面查询网关（零 `Secret` 权限）：校验 CRD/View 哈希、K8s `TokenReview` 与标准 Ed25519 JWKS JWT，提供分片 QPS 限流、审计与独立无锁 `/metrics`，剥离 `extra_*` 并强制注入租户隔离边界（Metrics/Logs/Traces） |
 | `MetricsTenant`（简称 `mt`） | 每 Namespace 单例（`metadata.name == "default"`），暴露监控端点、主/附加凭据、限流配额、基数状态与托管 Grafana 状态 |
 | `TenantAlertRule`（简称 `tar`） | 租户自服务告警规则，经 AST 校验与 `namespace` 强制注入后编译为 `VMRule` 或 `PrometheusRule` |
