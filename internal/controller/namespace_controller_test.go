@@ -17,18 +17,24 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"io"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -307,7 +313,7 @@ func TestNamespacePredicateWithAutoEnableSelector(t *testing.T) {
 	}
 }
 
-func TestHelmTemplateWorkspaceRolesAndAutoEnableSelector(t *testing.T) {
+func TestHelmTemplateNoTenantMemberRolesAndAutoEnableSelector(t *testing.T) {
 	t.Parallel()
 
 	helmBin, err := exec.LookPath("helm")
@@ -327,44 +333,89 @@ func TestHelmTemplateWorkspaceRolesAndAutoEnableSelector(t *testing.T) {
 		return string(out)
 	}
 
-	// Default: aggregateToWorkspaceRoles=true, autoEnableSelector=""
-	defaultOut := runTemplate()
-	for _, want := range []string{
-		`workspace.scclabs.dev/aggregate-to-admin: "true"`,
-		`workspace.scclabs.dev/aggregate-to-edit: "true"`,
-		`workspace.scclabs.dev/aggregate-to-view: "true"`,
-	} {
-		if !strings.Contains(defaultOut, want) {
-			t.Errorf("default helm template missing %q", want)
+	assertNoTenantMemberRoles := func(name, rendered string, allowedClusterRoles []string) {
+		t.Helper()
+		for _, forbidden := range []string{
+			"observability-member-",
+			"workspace.scclabs.dev/aggregate-to-",
+			"rbac.authorization.k8s.io/aggregate-to-",
+		} {
+			if strings.Contains(rendered, forbidden) {
+				t.Errorf("%s: helm template must not contain %q", name, forbidden)
+			}
+		}
+
+		type renderedDoc struct {
+			Kind     string              `json:"kind"`
+			Metadata metav1.ObjectMeta   `json:"metadata"`
+			Rules    []rbacv1.PolicyRule `json:"rules"`
+		}
+
+		dec := utilyaml.NewYAMLOrJSONDecoder(bytes.NewReader([]byte(rendered)), 4096)
+		var seenClusterRoles []string
+		for {
+			var doc renderedDoc
+			decodeErr := dec.Decode(&doc)
+			if errors.Is(decodeErr, io.EOF) {
+				break
+			}
+			if decodeErr != nil {
+				t.Fatalf("%s: decode rendered manifest: %v", name, decodeErr)
+			}
+			if doc.Kind == "" {
+				continue
+			}
+
+			for k := range doc.Metadata.Labels {
+				if strings.HasPrefix(k, "workspace.scclabs.dev/aggregate-to-") ||
+					strings.HasPrefix(k, "rbac.authorization.k8s.io/aggregate-to-") {
+					t.Errorf("%s: %s/%s carries forbidden aggregation label %q", name, doc.Kind, doc.Metadata.Name, k)
+				}
+			}
+
+			switch doc.Kind {
+			case "ClusterRole":
+				seenClusterRoles = append(seenClusterRoles, doc.Metadata.Name)
+				if !slices.Contains(allowedClusterRoles, doc.Metadata.Name) {
+					t.Errorf("%s: unexpected ClusterRole %q (allowed: %v)", name, doc.Metadata.Name, allowedClusterRoles)
+				}
+			case "Role":
+				for _, rule := range doc.Rules {
+					if slices.Contains(rule.Resources, "metricsviews") {
+						t.Errorf("%s: Role/%s must not grant metricsviews rules", name, doc.Metadata.Name)
+					}
+				}
+			}
+		}
+
+		for _, want := range allowedClusterRoles {
+			if !slices.Contains(seenClusterRoles, want) {
+				t.Errorf("%s: expected operator ClusterRole %q to be rendered, got %v", name, want, seenClusterRoles)
+			}
 		}
 	}
+
+	// Default values: only operator manager ClusterRole, zero tenant member roles, no --auto-enable-selector.
+	defaultOut := runTemplate()
+	assertNoTenantMemberRoles("default", defaultOut, []string{"observability-manager"})
 	if strings.Contains(defaultOut, "--auto-enable-selector") {
 		t.Error("default helm template should not render --auto-enable-selector when empty")
 	}
 
-	// Disabled: aggregateToWorkspaceRoles=false
-	disabledOut := runTemplate("--set", "memberRoles.aggregateToWorkspaceRoles=false")
-	for _, forbidden := range []string{
-		"workspace.scclabs.dev/aggregate-to-admin",
-		"workspace.scclabs.dev/aggregate-to-edit",
-		"workspace.scclabs.dev/aggregate-to-view",
-	} {
-		if strings.Contains(disabledOut, forbidden) {
-			t.Errorf("helm template with aggregateToWorkspaceRoles=false must not contain %q", forbidden)
-		}
-	}
-	for _, kept := range []string{
-		`rbac.authorization.k8s.io/aggregate-to-admin: "true"`,
-		`rbac.authorization.k8s.io/aggregate-to-edit: "true"`,
-		`rbac.authorization.k8s.io/aggregate-to-view: "true"`,
-	} {
-		if !strings.Contains(disabledOut, kept) {
-			t.Errorf("helm template with aggregateToWorkspaceRoles=false missing standard label %q", kept)
-		}
-	}
+	// Gateway + Grafana enabled: only operator manager and gateway ClusterRoles, zero tenant member roles.
+	fullOut := runTemplate(
+		"--set", "gateway.upstreamURL=http://vmsingle.mon.svc:8428",
+		"--set", "gateway.externalURL=https://metrics.example.com",
+		"--set", "grafana.enabled=true",
+		"--set", "grafana.adminURL=http://grafana.mon.svc:3000",
+		"--set", "grafana.externalURL=https://grafana.example.com",
+		"--set", "grafana.adminSecretName=grafana-admin",
+	)
+	assertNoTenantMemberRoles("gateway-grafana", fullOut, []string{"observability-manager", "observability-gateway"})
 
-	// Enabled autoEnableSelector
+	// Enabled autoEnableSelector: passes flag to manager while still rendering zero tenant member roles.
 	selectorOut := runTemplate("--set", "manager.autoEnableSelector=workspace.scclabs.dev/name")
+	assertNoTenantMemberRoles("auto-enable-selector", selectorOut, []string{"observability-manager"})
 	if !strings.Contains(selectorOut, "--auto-enable-selector=workspace.scclabs.dev/name") {
 		t.Error("helm template with manager.autoEnableSelector set missing --auto-enable-selector arg")
 	}

@@ -27,4 +27,9 @@
 | `gateway.httpRoute.*` | `enabled=false` | 通过 Gateway API `HTTPRoute` 暴露网关 |
 | `gateway.ingress.*` | `enabled=false` | 通过 Kubernetes `Ingress` 暴露网关 |
 | `grafana.*` | `enabled=false` | 托管多租户 Grafana 自动编排配置，详见 [grafana.md](./grafana.md) |
-| `memberRoles.aggregateToWorkspaceRoles` | `true` | 将 `observability-member-admin` / `observability-member-view` 自动聚合至 `workspace.scclabs.dev` 的 `admin`/`edit`/`view` 角色 |
+
+## 3. 租户 RBAC 授权
+
+`observability` Helm Chart 遵循薄算子（thin-operator）原则，仅创建自身控制面与数据面所需的最小 RBAC，**不内置**租户成员 `ClusterRole` 或外部平台角色聚合标签。
+
+租户命名空间内对 `obs.scclabs.dev` 资源（`metricstenants`、`tenantalertrules`）与凭据 `Secret`（`observability-credentials`、`observability-grafana-login`）的访问授权应由外部平台统一配置——例如在 `workspace` Chart 中通过 `rbac.extraAggregatedRoles` 聚合到租户 `admin`/`edit`/`view` 角色，或由集群管理员独立维护标准 `ClusterRole`。配置时请勿将平台管理员专用的 `metricsviews` 授予普通租户角色。

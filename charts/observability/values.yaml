@@ -170,10 +170,3 @@ networkPolicy:
   enabled: false
   allowedIngressNamespaces: []
   monitoringNamespaces: []
-
-# Standard Kubernetes aggregated RBAC roles for tenant namespaces
-memberRoles:
-  # Aggregate observability member roles into workspace.scclabs.dev admin/edit/view ClusterRoles
-  aggregateToWorkspaceRoles: true
-  extraAdminLabels: {}
-  extraViewLabels: {}
